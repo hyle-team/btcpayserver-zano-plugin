@@ -5,6 +5,15 @@
     <WarningsAsErrors>$(WarningsAsErrors);NU1901;NU1902;NU1903;NU1904</WarningsAsErrors>
   </PropertyGroup>
 
+  <!-- These host consumers need the same framework for dependency pruning. -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0' and
+                        ('$(MSBuildProjectName)' == 'BTCPayServer.Plugins.Zano' or
+                         '$(MSBuildProjectName)' == 'BTCPayServer.Plugins.UnitTests' or
+                         '$(MSBuildProjectName)' == 'BTCPayServer.Plugins.IntegrationTests' or
+                         '$(MSBuildProjectName)' == 'BTCPayServer.PluginPacker')">
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
   <!-- Patch the pinned 2.4.5 host without modifying the upstream submodule. -->
   <ItemGroup Condition="'$(MSBuildProjectName)' == 'BTCPayServer' and '$(Version)' == '2.4.5'">
     <PackageReference Update="Microsoft.AspNetCore.SignalR.Protocols.NewtonsoftJson" Version="10.0.13" />
