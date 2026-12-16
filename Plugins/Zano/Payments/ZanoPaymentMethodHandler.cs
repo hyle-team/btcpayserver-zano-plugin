@@ -2,6 +2,7 @@ using System;
 using System.Security.Cryptography;
 using System.Threading.Tasks;
 
+using BTCPayServer.Client;
 using BTCPayServer.Data;
 using BTCPayServer.Payments;
 using BTCPayServer.Plugins.Zano.RPC.Models;
@@ -18,24 +19,35 @@ namespace BTCPayServer.Plugins.Zano.Payments
         public ZanoSpecificBtcPayNetwork Network => _network;
         public JsonSerializer Serializer { get; }
         private readonly ZanoRpcProvider _zanoRpcProvider;
+        private readonly ZanoStoreWalletAccess _walletAccess;
 
         public PaymentMethodId PaymentMethodId { get; }
 
-        public ZanoPaymentMethodHandler(ZanoSpecificBtcPayNetwork network, ZanoRpcProvider zanoRpcProvider)
+        public ZanoPaymentMethodHandler(ZanoSpecificBtcPayNetwork network, ZanoRpcProvider zanoRpcProvider,
+            ZanoStoreWalletAccess walletAccess)
         {
             PaymentMethodId = PaymentTypes.CHAIN.GetPaymentMethodId(network.CryptoCode);
             _network = network;
             Serializer = BlobSerializer.CreateSerializer().Serializer;
             _zanoRpcProvider = zanoRpcProvider;
+            _walletAccess = walletAccess;
         }
 
         bool IsReady() => _zanoRpcProvider.IsConfigured(_network.CryptoCode) && _zanoRpcProvider.IsAvailable(_network.CryptoCode);
 
-        public Task BeforeFetchingRates(PaymentMethodContext context)
+        public async Task BeforeFetchingRates(PaymentMethodContext context)
         {
             context.Prompt.Currency = _network.CryptoCode;
-            context.Prompt.Divisibility = _network.Divisibility;
-            if (context.Prompt.Activated && IsReady())
+            var savedPrompt = context.InvoiceEntity.GetPaymentPrompt(PaymentMethodId);
+            context.Prompt.Divisibility = savedPrompt?.Divisibility ?? _network.Divisibility;
+            var assetId = ZanoOnChainPaymentMethodDetails.ResolveAssetId(_network,
+                savedPrompt is null ? _network.AssetId : ParsePaymentPromptDetails(savedPrompt.Details)?.AssetId);
+            if (assetId == null || context.Prompt.Divisibility is < 0 or > 18)
+                return;
+
+            // Save the quote even when core is deferring activation until checkout.
+            context.Prompt.Details = JObject.FromObject(new ZanoOnChainPaymentMethodDetails { AssetId = assetId }, Serializer);
+            if (context.Prompt.Activated && IsReady() && await _walletAccess.IsApprovedAsync(context.Store.Id))
             {
                 try
                 {
@@ -54,11 +66,17 @@ namespace BTCPayServer.Plugins.Zano.Payments
                     context.Logs.Write($"Error in BeforeFetchingRates: {ex.Message}", InvoiceEventData.EventSeverity.Error);
                 }
             }
-            return Task.CompletedTask;
         }
 
         public async Task ConfigurePrompt(PaymentMethodContext context)
         {
+            if (!await _walletAccess.IsApprovedAsync(context.Store.Id))
+                throw new PaymentMethodUnavailableException("A server operator must approve this store's use of the shared Zano wallet.");
+
+            var assetId = ParsePaymentPromptDetails(context.Prompt.Details)?.AssetId;
+            if (assetId == null)
+                throw new PaymentMethodUnavailableException("This invoice has no saved Zano asset. Create a new invoice.");
+
             if (!_zanoRpcProvider.IsConfigured(_network.CryptoCode))
             {
                 throw new PaymentMethodUnavailableException("BTCPAY_ZANO_WALLET_DAEMON_URI or BTCPAY_ZANO_DAEMON_URI isn't configured");
@@ -75,7 +93,7 @@ namespace BTCPayServer.Plugins.Zano.Payments
             {
                 PaymentId = zanoPrepare.PaymentId,
                 InvoiceSettledConfirmationThreshold = ParsePaymentMethodConfig(context.PaymentMethodConfig).InvoiceSettledConfirmationThreshold,
-                AssetId = _network.AssetId
+                AssetId = assetId
             };
             context.Prompt.Destination = address.IntegratedAddress;
             // The Zano tx fee is paid out-of-band by the sender's wallet from their own
@@ -87,6 +105,13 @@ namespace BTCPayServer.Plugins.Zano.Payments
             context.Prompt.PaymentMethodFee = 0m;
             context.Prompt.Details = JObject.FromObject(details, Serializer);
             context.TrackedDestinations.Add(address.IntegratedAddress);
+        }
+
+        public async Task ValidatePaymentMethodConfig(PaymentMethodConfigValidationContext validationContext)
+        {
+            if (!await _walletAccess.IsApprovedAsync(validationContext.Store.Id))
+                validationContext.SetMissingPermission(Policies.CanModifyServerSettings,
+                    "A server operator must approve this store's use of the shared Zano wallet.");
         }
 
         private ZanoPaymentPromptDetails ParsePaymentMethodConfig(JToken config)
@@ -106,7 +131,7 @@ namespace BTCPayServer.Plugins.Zano.Payments
 
         public ZanoOnChainPaymentMethodDetails ParsePaymentPromptDetails(JToken details)
         {
-            return details.ToObject<ZanoOnChainPaymentMethodDetails>(Serializer);
+            return details?.Type == JTokenType.Object ? details.ToObject<ZanoOnChainPaymentMethodDetails>(Serializer) : null;
         }
         object IPaymentMethodHandler.ParsePaymentPromptDetails(JToken details)
         {

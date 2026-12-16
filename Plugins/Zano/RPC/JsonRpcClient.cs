@@ -38,6 +38,8 @@ namespace BTCPayServer.Plugins.Zano.RPC
             // daemon. The default 30s budget let one wedged daemon consume up to
             // ~90s (with retries) per probed payment inside the wallet-scan lock.
             "get_tx_details",
+            "getblockheaderbyheight",
+            "get_blocks_details",
             // Targeted wallet lookup by payment id — same point-query profile.
             "get_bulk_payments"
         };
@@ -64,6 +66,8 @@ namespace BTCPayServer.Plugins.Zano.RPC
             "get_wallet_info",
             "get_recent_txs_and_info2",
             "get_tx_details",
+            "getblockheaderbyheight",
+            "get_blocks_details",
             "get_bulk_payments",
             "get_asset_info",
             "make_integrated_address",

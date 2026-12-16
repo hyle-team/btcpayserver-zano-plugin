@@ -1,3 +1,4 @@
+@using BTCPayServer.Client
 @using BTCPayServer.Plugins.Zano
 @using BTCPayServer.Plugins.Zano.Configuration
 @using BTCPayServer.Plugins.Zano.Controllers
@@ -62,7 +63,7 @@
                        && ViewContext.RouteData.Values.TryGetValue("cryptoCode", out var routeCryptoCode)
                        && routeCryptoCode is not null
                        && routeCryptoCode.ToString() == cryptoCode;
-        <li class="nav-item">
+        <li class="nav-item" permission="@Policies.CanModifyStoreSettings">
             <a class="nav-link @(isActive ? "active" : "")"
                asp-route-cryptoCode="@cryptoCode"
                asp-route-storeId="@storeId"

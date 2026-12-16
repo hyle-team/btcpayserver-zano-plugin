@@ -398,41 +398,6 @@ namespace BTCPayServer.Plugins.UnitTests.Zano.Services
             Assert.Null(ZanoListener.ClassifyTxDetailsResponse(response));
         }
 
-        // Recovery must never trust the pre-drop record. keeper_block > 0 = confirmed
-        // at that height; -1 = pool only → zero confirmations, Processing at most.
-        [Trait("Category", "Unit")]
-        [Fact]
-        public void ApplyRecoveredPlacement_ConfirmedTx_RecomputesFromKeeperBlock()
-        {
-            var details = new ZanoPaymentData { BlockHeight = 100, ConfirmationCount = 50 };
-            ZanoListener.ApplyRecoveredPlacement(details, keeperBlock: 120, currentHeight: 123);
-            Assert.Equal(120L, details.BlockHeight);
-            Assert.Equal(3L, details.ConfirmationCount);
-        }
-
-        [Trait("Category", "Unit")]
-        [Theory]
-        [InlineData(-1L)]
-        [InlineData(0L)]
-        [InlineData(null)]
-        public void ApplyRecoveredPlacement_PoolOrUnknown_ZeroesConfirmations(long? keeperBlock)
-        {
-            var details = new ZanoPaymentData { BlockHeight = 100, ConfirmationCount = 50 };
-            ZanoListener.ApplyRecoveredPlacement(details, keeperBlock, currentHeight: 123);
-            Assert.Equal(0L, details.BlockHeight);
-            Assert.Equal(0L, details.ConfirmationCount);
-            Assert.False(ZanoListener.GetStatus(details, SpeedPolicy.MediumSpeed, nowUnixSeconds: 1_700_000_000L));
-        }
-
-        [Trait("Category", "Unit")]
-        [Fact]
-        public void ApplyRecoveredPlacement_ReorgBelowTip_ClampsToZero()
-        {
-            var details = new ZanoPaymentData();
-            ZanoListener.ApplyRecoveredPlacement(details, keeperBlock: 130, currentHeight: 123);
-            Assert.Equal(0L, details.ConfirmationCount);
-        }
-
         // Window is anchored on first settlement when known; Created is only a fallback
         // for rows written before SettledAt existed.
         [Trait("Category", "Unit")]

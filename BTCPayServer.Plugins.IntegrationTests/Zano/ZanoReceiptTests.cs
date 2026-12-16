@@ -188,7 +188,8 @@ public class ZanoReceiptTests(ITestOutputHelper helper) : ZanoIntegrationTestBas
         await listener.StopAsync(TestContext.Current.CancellationToken);
         await s.RegisterNewUser(true);
         await s.CreateNewStore(preferredExchange: "Kraken");
-        await s.Page.Locator("a.nav-link[href*='zano/ZANO']").ClickAsync();
+        await IntegrationTestUtils.SetSharedWalletAccessAsync(s);
+        await s.Page.Locator("a.nav-link[href$='/zano/ZANO']").ClickAsync();
         await s.Page.CheckAsync("#Enabled");
         await s.Page.SelectOptionAsync("#SettlementConfirmationThresholdChoice", "2");
         await s.Page.ClickAsync("#SaveButton");

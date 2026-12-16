@@ -1,3 +1,4 @@
+@using BTCPayServer.Client
 @using StoreZanoAssetsViewModel = BTCPayServer.Plugins.Zano.Controllers.UIZanoStoreController.StoreZanoAssetsViewModel
 @using StoreZanoAssetRow = BTCPayServer.Plugins.Zano.Controllers.UIZanoStoreController.StoreZanoAssetRow
 @model StoreZanoAssetsViewModel
@@ -12,7 +13,14 @@
 <div class="row">
     <div class="col-md-8">
         <h3>Zano assets</h3>
-        <p class="text-secondary">
+        <form method="post" asp-action="SetWalletAccess" asp-route-storeId="@Model.StoreId" class="mb-3">
+            <p>Shared wallet access is @(Model.WalletApproved ? "approved" : "not approved") for this store.</p>
+            <button type="submit" name="approved" value="@(!Model.WalletApproved ? "true" : "false")"
+                    class="btn btn-secondary" id="ZanoWalletAccess">
+                @(Model.WalletApproved ? "Revoke shared wallet access" : "Approve shared wallet access")
+            </button>
+        </form>
+        <p class="text-secondary" permission="@Policies.CanModifyStoreSettings">
             Pick which Zano networks this store accepts. Anything left unticked is
             hidden from invoices and the per-method config page. Native ZANO and
             each Confidential Asset registered via <code>BTCPAY_ZANO_EXTRA_ASSETS</code>
@@ -27,7 +35,7 @@
         }
         else
         {
-            <form method="post" asp-action="StoreZanoAssets">
+            <form method="post" asp-action="StoreZanoAssets" asp-route-storeId="@Model.StoreId" permission="@Policies.CanModifyStoreSettings">
                 <table class="table">
                     <thead>
                         <tr>

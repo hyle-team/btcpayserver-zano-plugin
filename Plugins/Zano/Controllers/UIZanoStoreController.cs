@@ -22,7 +22,7 @@ namespace BTCPayServer.Plugins.Zano.Controllers
 {
     [Route("stores/{storeId}/zano")]
     [Authorize(AuthenticationSchemes = AuthenticationSchemes.Cookie)]
-    [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
+    [Authorize(Policy = Policies.CanViewStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     [Authorize(Policy = Policies.CanModifyServerSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     public class UIZanoStoreController : Controller
     {
@@ -30,17 +30,20 @@ namespace BTCPayServer.Plugins.Zano.Controllers
         private readonly StoreRepository _storeRepository;
         private readonly ZanoRpcProvider _zanoRpcProvider;
         private readonly PaymentMethodHandlerDictionary _handlers;
+        private readonly ZanoStoreWalletAccess _walletAccess;
         private IStringLocalizer StringLocalizer { get; }
 
         public UIZanoStoreController(ZanoConfiguration zanoConfiguration,
             StoreRepository storeRepository, ZanoRpcProvider zanoRpcProvider,
             PaymentMethodHandlerDictionary handlers,
+            ZanoStoreWalletAccess walletAccess,
             IStringLocalizer stringLocalizer)
         {
             _zanoConfiguration = zanoConfiguration;
             _storeRepository = storeRepository;
             _zanoRpcProvider = zanoRpcProvider;
             _handlers = handlers;
+            _walletAccess = walletAccess;
             StringLocalizer = stringLocalizer;
         }
 
@@ -85,6 +88,7 @@ namespace BTCPayServer.Plugins.Zano.Controllers
             };
         }
 
+        [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
         [HttpGet("{cryptoCode}")]
         public IActionResult GetStoreZanoPaymentMethod(string cryptoCode)
         {
@@ -107,6 +111,7 @@ namespace BTCPayServer.Plugins.Zano.Controllers
             return View("/Views/Zano/GetStoreZanoPaymentMethod.cshtml", vm);
         }
 
+        [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
         [HttpPost("{cryptoCode}")]
         public async Task<IActionResult> GetStoreZanoPaymentMethod(ZanoPaymentMethodViewModel viewModel, string cryptoCode)
         {
@@ -164,12 +169,24 @@ namespace BTCPayServer.Plugins.Zano.Controllers
         // plugin upgrade until the merchant re-ticked everything. Per-method Enable
         // toggle and the assets-page checkbox are two surfaces for the same bit.
         [HttpGet("assets")]
-        public IActionResult StoreZanoAssets()
+        public async Task<IActionResult> StoreZanoAssets()
         {
             var vm = BuildAssetsViewModel(StoreData);
+            vm.WalletApproved = await _walletAccess.IsApprovedAsync(StoreData.Id);
             return View("/Views/Zano/StoreZanoAssets.cshtml", vm);
         }
 
+        [HttpPost("wallet-access")]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> SetWalletAccess([FromForm] bool? approved)
+        {
+            if (!ModelState.IsValid || approved is null)
+                return BadRequest();
+            await _walletAccess.SetApprovalAsync(StoreData.Id, approved.Value);
+            return RedirectToAction(nameof(StoreZanoAssets), new { storeId = StoreData.Id });
+        }
+
+        [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
         [HttpPost("assets")]
         public async Task<IActionResult> StoreZanoAssets(StoreZanoAssetsViewModel viewModel)
         {
@@ -219,7 +236,7 @@ namespace BTCPayServer.Plugins.Zano.Controllers
                     };
                 })
                 .ToList();
-            return new StoreZanoAssetsViewModel { Rows = rows };
+            return new StoreZanoAssetsViewModel { Rows = rows, StoreId = storeData.Id };
         }
 
         private bool IsCryptoWhitelisted(StoreData storeData, string cryptoCode)
@@ -231,6 +248,8 @@ namespace BTCPayServer.Plugins.Zano.Controllers
         public class StoreZanoAssetsViewModel
         {
             public List<StoreZanoAssetRow> Rows { get; set; } = [];
+            public bool WalletApproved { get; set; }
+            public string StoreId { get; set; }
             public List<string> WhitelistedCryptoCodes { get; set; } = [];
         }
 

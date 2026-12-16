@@ -96,6 +96,7 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
         services.AddSingleton(provider =>
                 ConfigureZanoConfiguration(provider));
         services.AddSingleton<ZanoRpcProvider>();
+        services.AddSingleton<ZanoStoreWalletAccess>();
         services.AddHostedService<ZanoSummaryUpdaterHostedService>();
         services.AddHostedService<ZanoListener>();
         services.AddHostedService<ZanoLoadUpService>();
@@ -103,7 +104,6 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
 
         services.AddUIExtension("store-wallets-nav", "/Views/Zano/StoreWalletsNavZanoExtension.cshtml");
         services.AddUIExtension("store-invoices-payments", "/Views/Zano/ViewZanoPaymentData.cshtml");
-        services.AddUIExtension("checkout-bitcoin-post-content", "/Views/Zano/CheckoutBitcoinCakeWallet.cshtml");
         services.AddSingleton<ISyncSummaryProvider, ZanoSyncSummaryProvider>();
     }
 

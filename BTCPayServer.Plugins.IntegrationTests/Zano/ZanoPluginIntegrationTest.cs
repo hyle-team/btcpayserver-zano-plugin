@@ -41,7 +41,8 @@ public class ZanoPluginIntegrationTest(ITestOutputHelper helper) : ZanoIntegrati
 
         await s.RegisterNewUser(true);
         await s.CreateNewStore(preferredExchange: "Kraken");
-        await s.Page.Locator("a.nav-link[href*='zano/ZANO']").ClickAsync();
+        await IntegrationTestUtils.SetSharedWalletAccessAsync(s);
+        await s.Page.Locator("a.nav-link[href$='/zano/ZANO']").ClickAsync();
 
         // Enable Zano and configure settlement threshold
         await s.Page.CheckAsync("#Enabled");
@@ -80,7 +81,7 @@ public class ZanoPluginIntegrationTest(ITestOutputHelper helper) : ZanoIntegrati
 
         // Select confirmation time to 0
         await s.Page.GoBackAsync();
-        await s.Page.Locator("a.nav-link[href*='zano/ZANO']").ClickAsync();
+        await s.Page.Locator("a.nav-link[href$='/zano/ZANO']").ClickAsync();
         await s.Page.SelectOptionAsync("#SettlementConfirmationThresholdChoice", "1");
         await s.Page.ClickAsync("#SaveButton");
 
@@ -94,7 +95,8 @@ public class ZanoPluginIntegrationTest(ITestOutputHelper helper) : ZanoIntegrati
         await IntegrationTestUtils.WaitForZanoAsync(s);
         await s.RegisterNewUser(true);
         await s.CreateNewStore(preferredExchange: "Kraken");
-        await s.Page.Locator("a.nav-link[href*='zano/ZANO']").ClickAsync();
+        await IntegrationTestUtils.SetSharedWalletAccessAsync(s);
+        await s.Page.Locator("a.nav-link[href$='/zano/ZANO']").ClickAsync();
         await s.Page.CheckAsync("#Enabled");
         await s.Page.ClickAsync("#SaveButton");
 
@@ -106,7 +108,7 @@ public class ZanoPluginIntegrationTest(ITestOutputHelper helper) : ZanoIntegrati
         Assert.False(await enabled.IsCheckedAsync());
         await enabled.CheckAsync();
         await s.Page.ClickAsync("#SaveAssetWhitelist");
-        await s.Page.Locator("a.nav-link[href*='zano/ZANO']").ClickAsync();
+        await s.Page.Locator("a.nav-link[href$='/zano/ZANO']").ClickAsync();
         Assert.True(await s.Page.IsCheckedAsync("#Enabled"));
     }
 
@@ -118,7 +120,8 @@ public class ZanoPluginIntegrationTest(ITestOutputHelper helper) : ZanoIntegrati
         await IntegrationTestUtils.WaitForZanoAsync(s);
         await s.RegisterNewUser(true);
         await s.CreateNewStore(preferredExchange: "Kraken");
-        await s.Page.Locator("a.nav-link[href*='zano/ZANO']").ClickAsync();
+        await IntegrationTestUtils.SetSharedWalletAccessAsync(s);
+        await s.Page.Locator("a.nav-link[href$='/zano/ZANO']").ClickAsync();
         await s.Page.CheckAsync("#Enabled");
         await s.Page.ClickAsync("#SaveButton");
         var stores = s.Server.PayTester.StoreRepository;
@@ -145,7 +148,8 @@ public class ZanoPluginIntegrationTest(ITestOutputHelper helper) : ZanoIntegrati
         await IntegrationTestUtils.WaitForZanoAsync(s);
         await s.RegisterNewUser(true);
         await s.CreateNewStore();
-        await s.Page.Locator("a.nav-link[href*='zano/ZANO']").ClickAsync();
+        await IntegrationTestUtils.SetSharedWalletAccessAsync(s);
+        await s.Page.Locator("a.nav-link[href$='/zano/ZANO']").ClickAsync();
         await s.Page.CheckAsync("#Enabled");
         await s.Page.ClickAsync("#SaveButton");
         var invoiceId = await s.CreateInvoice(amount: 4, currency: "ZANO");
@@ -198,7 +202,7 @@ public class ZanoPluginIntegrationTest(ITestOutputHelper helper) : ZanoIntegrati
         await IntegrationTestUtils.WaitForZanoAsync(s);
         await s.RegisterNewUser(true);
         await s.CreateNewStore();
-        await s.Page.Locator("a.nav-link[href*='zano/ZANO']").ClickAsync();
+        await s.Page.Locator("a.nav-link[href$='/zano/ZANO']").ClickAsync();
 
         Assert.Contains("Wallet RPC available: True", await s.Page.ContentAsync());
     }
