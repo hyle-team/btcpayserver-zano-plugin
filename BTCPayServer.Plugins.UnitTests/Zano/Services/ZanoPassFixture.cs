@@ -68,9 +68,9 @@ internal static class ZanoPassFixture
 
     public static string Address(string paymentId) => $"iZ{paymentId}";
 
-    public static InvoiceEntity Invoice(int n, InvoiceStatus status, PaymentStatus? paymentStatus, int missingPolls = 0)
+    public static InvoiceEntity Invoice(int n, InvoiceStatus status, PaymentStatus? paymentStatus, int missingPolls = 0, string cryptoCode = "ZANO")
     {
-        var pmi = PaymentTypes.CHAIN.GetPaymentMethodId("ZANO");
+        var pmi = PaymentTypes.CHAIN.GetPaymentMethodId(cryptoCode);
         var serializer = BlobSerializer.CreateSerializer().Serializer;
         var invoice = new InvoiceEntity { Id = $"invoice-{n}", StoreId = "store", Status = status, Currency = "ZANO", SpeedPolicy = SpeedPolicy.MediumSpeed };
         invoice.AddRate(new("ZANO", "ZANO"), 1m);
@@ -79,10 +79,10 @@ internal static class ZanoPassFixture
 #pragma warning restore CS0618
         invoice.SetPaymentPrompt(pmi, new PaymentPrompt
         {
-            Currency = "ZANO",
+            Currency = cryptoCode,
             Divisibility = 12,
             Destination = Address(Pid(n)),
-            Details = JObject.FromObject(new ZanoOnChainPaymentMethodDetails { PaymentId = Pid(n), AssetId = ZanoAssets.NativeAssetId }, serializer)
+            Details = JObject.FromObject(new ZanoOnChainPaymentMethodDetails { PaymentId = Pid(n), AssetId = AssetId(cryptoCode) }, serializer)
         });
         if (paymentStatus is not { } recordedStatus)
         {
@@ -112,33 +112,41 @@ internal static class ZanoPassFixture
         return invoice;
     }
 
-    public static ZanoConfiguration Configuration() => new()
+    // ZANO, or a made-up asset per crypto code.
+    public static string AssetId(string cryptoCode) => cryptoCode == "ZANO"
+        ? ZanoAssets.NativeAssetId
+        : Convert.ToHexString(System.Text.Encoding.ASCII.GetBytes(cryptoCode)).ToLowerInvariant().PadLeft(64, 'e');
+
+    public static ZanoConfiguration Configuration(params string[] moreAssets) => new()
     {
-        ZanoConfigurationItems = new()
-        {
-            ["ZANO"] = new() { DaemonRpcUri = new Uri("http://daemon.invalid"), InternalWalletRpcUri = new Uri(ConfiguredWallet) }
-        }
+        ZanoConfigurationItems = moreAssets.Prepend("ZANO").ToDictionary(code => code,
+            _ => new ZanoConfigurationItem { DaemonRpcUri = new Uri("http://daemon.invalid"), InternalWalletRpcUri = new Uri(ConfiguredWallet) })
     };
 
-    public static ZanoRpcProvider Rpc(HttpMessageHandler handler)
+    public static ZanoRpcProvider Rpc(HttpMessageHandler handler, params string[] moreAssets)
     {
         var factory = new Mock<IHttpClientFactory>();
         factory.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(handler, false));
-        var rpc = new ZanoRpcProvider(Configuration(), new EventAggregator(new Logs()), factory.Object, NullLogger<JsonRpcClient>.Instance);
-        rpc.Summaries["ZANO"] = new ZanoRpcProvider.ZanoSummary { Synced = true, WalletAvailable = true, WalletHeight = WalletHeight, CurrentHeight = WalletHeight };
+        var configuration = Configuration(moreAssets);
+        var rpc = new ZanoRpcProvider(configuration, new EventAggregator(new Logs()), factory.Object, NullLogger<JsonRpcClient>.Instance);
+        foreach (var code in configuration.ZanoConfigurationItems.Keys)
+        {
+            rpc.Summaries[code] = new ZanoRpcProvider.ZanoSummary { Synced = true, WalletAvailable = true, WalletHeight = WalletHeight, CurrentHeight = WalletHeight };
+        }
         return rpc;
     }
 
     // Runs real passes; invoices, payment writes and notifications stay in memory. scanned
     // is what core and the reconciliation selection return, Database what a lookup finds.
-    public sealed class PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener> logger, ZanoUnaccountingHold hold, ZanoSpecificBtcPayNetwork network, ZanoRpcProvider provider)
-        : ZanoListener(null, new EventAggregator(new Logs()), provider, Configuration(),
-            new BTCPayNetworkProvider([network], new NBXplorerNetworkProvider(ChainName.Regtest), new Logs()), logger,
-            new PaymentMethodHandlerDictionary([new ZanoPaymentMethodHandler(network, provider, null)]), null, null, hold)
+    public sealed class PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener> logger, ZanoUnaccountingHold hold, string[] moreAssets, ZanoSpecificBtcPayNetwork[] networks, ZanoRpcProvider provider)
+        : ZanoListener(null, new EventAggregator(new Logs()), provider, Configuration(moreAssets),
+            new BTCPayNetworkProvider(networks, new NBXplorerNetworkProvider(ChainName.Regtest), new Logs()), logger,
+            new PaymentMethodHandlerDictionary(networks.Select(network => new ZanoPaymentMethodHandler(network, provider, null))), null, null, hold)
     {
-        public PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener>? logger = null, ZanoUnaccountingHold? hold = null)
-            : this(rpc, scanned, logger ?? new CapturingLogger(), hold ?? new ZanoUnaccountingHold(),
-                new ZanoSpecificBtcPayNetwork { CryptoCode = "ZANO", Divisibility = 12, AssetId = ZanoAssets.NativeAssetId, IsNative = true }, Rpc(rpc))
+        public PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener>? logger = null, ZanoUnaccountingHold? hold = null, params string[] moreAssets)
+            : this(rpc, scanned, logger ?? new CapturingLogger(), hold ?? new ZanoUnaccountingHold(), moreAssets,
+                moreAssets.Prepend("ZANO").Select(code => new ZanoSpecificBtcPayNetwork { CryptoCode = code, Divisibility = 12, AssetId = AssetId(code), IsNative = code == "ZANO" }).ToArray(),
+                Rpc(rpc, moreAssets))
         {
         }
 
@@ -161,6 +169,8 @@ internal static class ZanoPassFixture
         public bool ScanIncomplete { get; set; }
         internal override DateTimeOffset UtcNow => DateTimeOffset.UtcNow + ClockOffset;
         internal override TimeSpan ReconciliationBudget => Budget ?? base.ReconciliationBudget;
+        internal override CancellationTokenSource StartBudget(TimeSpan time, CancellationToken cancellationToken)
+            => Endpoints.DaemonCallTime > TimeSpan.Zero ? Endpoints.StartBudget(time, cancellationToken) : base.StartBudget(time, cancellationToken);
         public int SelectionRefreshes { get; private set; }
         internal override void ForgetSelection(ZanoWalletGroup walletGroup) => SelectionRefreshes++;
         internal override bool IsScanIncomplete(string cryptoCode) => ScanIncomplete || base.IsScanIncomplete(cryptoCode);
@@ -177,7 +187,7 @@ internal static class ZanoPassFixture
             }
         }
 
-        public Task RunAsync() => UpdateAllPaymentStatesForWalletGroupAsync(Configuration().GroupByWallet().Single(), TestContext.Current.CancellationToken);
+        public Task RunAsync() => UpdateAllPaymentStatesForWalletGroupAsync(Configuration(moreAssets).GroupByWallet().Single(), TestContext.Current.CancellationToken);
 
         internal override Task<InvoiceEntity[]> GetReconciliationInvoices(PaymentMethodId paymentMethodId, CancellationToken cancellationToken)
             => Task.FromResult(Scanned);
@@ -204,9 +214,20 @@ internal static class ZanoPassFixture
         internal override Task<InvoiceEntity[]> LoadInvoicesAsync(string[] invoiceIds, CancellationToken cancellationToken)
             => Task.FromResult(Database.Where(i => invoiceIds.Contains(i.Id)).ToArray());
 
+        // Payments the database does not take.
+        public HashSet<string> CannotSave { get; } = [];
+        public Action? OnUpdate { get; set; }
+
         internal override Task<PaymentEntity> AddPaymentAsync(PaymentData payment, string transactionId)
         {
+            if (CannotSave.Contains(transactionId))
+            {
+                throw new InvalidOperationException("database unavailable");
+            }
             Recorded.Add(payment);
+#pragma warning disable CS0618
+            Scanned.Concat(Database).FirstOrDefault(i => i.Id == payment.InvoiceDataId)?.Payments.Add(payment.GetBlob());
+#pragma warning restore CS0618
             // Null is core's answer for "already there": no received-payment event.
             return Task.FromResult<PaymentEntity>(null!);
         }
@@ -218,6 +239,7 @@ internal static class ZanoPassFixture
                 throw new InvalidOperationException("database unavailable");
             }
             Updated.AddRange(payments);
+            OnUpdate?.Invoke();
             return Task.CompletedTask;
         }
 
@@ -248,7 +270,37 @@ internal static class ZanoPassFixture
         // After this many lookups per pass (chain anchor aside) the daemon hangs.
         public int? DaemonAnswersPerPass { get; set; }
         private int _daemonAnswers;
-        public void StartPass() => _daemonAnswers = 0;
+        public void StartPass()
+        {
+            _daemonAnswers = 0;
+            PassLookups.Clear();
+        }
+
+        // The transactions looked up in this pass, in order, without the chain anchor.
+        public List<string> PassLookups { get; } = [];
+
+        // A slow daemon in simulated time: each answer about a payment takes this long, and the
+        // call that is running when the time of the pass is over gets cancelled.
+        public TimeSpan DaemonCallTime { get; set; }
+        public HashSet<string> DaemonHangsOn { get; } = [];
+        private CancellationTokenSource? _budget;
+        private TimeSpan _timeLeft;
+
+        public CancellationTokenSource StartBudget(TimeSpan time, CancellationToken cancellationToken)
+        {
+            _timeLeft = time;
+            return _budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        }
+
+        private void SpendTime(bool hangs, CancellationToken cancellationToken)
+        {
+            _timeLeft = hangs ? -DaemonCallTime : _timeLeft - DaemonCallTime;
+            if (_timeLeft < TimeSpan.Zero)
+            {
+                _budget?.Cancel();
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+        }
         public HashSet<string> WalletStillLists { get; } = [];
         public string? AddressError { get; set; }
         public Dictionary<string, int> Calls { get; } = [];
@@ -282,6 +334,11 @@ internal static class ZanoPassFixture
                 case "get_tx_details":
                     var hash = parameters.Value<string>("tx_hash")!;
                     DaemonLookups[hash] = DaemonLookups.GetValueOrDefault(hash) + 1;
+                    if (hash != AnchorTx)
+                    {
+                        PassLookups.Add(hash);
+                        SpendTime(DaemonHangsOn.Contains(hash), cancellationToken);
+                    }
                     if (hash != AnchorTx && _daemonAnswers++ >= DaemonAnswersPerPass)
                     {
                         await Task.Delay(Timeout.Infinite, cancellationToken);
@@ -297,6 +354,7 @@ internal static class ZanoPassFixture
                         : new { error = new { code = -14, message = "tx is not found" } };
                     break;
                 case "get_blocks_details":
+                    SpendTime(false, cancellationToken);
                     var start = parameters.Value<long>("height_start");
                     body = new
                     {
