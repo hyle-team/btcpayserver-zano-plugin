@@ -24,7 +24,7 @@ namespace BTCPayServer.Plugins.UnitTests.Zano.Services;
 public class ZanoUnaccountingHoldTests
 {
     private const string Wallet = "w";
-    private const int Limit = ZanoListener.MaxUnaccountedPerPass;
+    private const int Limit = ZanoListener.MaxUnapprovedLosses;
     private static readonly DateTimeOffset Now = DateTimeOffset.FromUnixTimeSeconds(1_800_000_000);
 
     [Fact]
@@ -298,8 +298,8 @@ public class ZanoUnaccountingHoldTests
     }
 
     [Theory]
-    [InlineData(7, "7 settled payments look lost. They were not changed, because more than 3 were lost at once.")]
-    [InlineData(1, "1 settled payment looks lost. It was not changed, because more than 3 were lost at once.")]
+    [InlineData(7, "7 settled payments look lost. They were not changed, because more than 3 went missing within an hour.")]
+    [InlineData(1, "1 settled payment looks lost. It was not changed, because more than 3 went missing within an hour.")]
     public void TheNotificationNamesTheCountAndLeadsToThePage(int count, string expected)
     {
         var links = new Mock<LinkGenerator>();

@@ -155,6 +155,28 @@ internal static class ZanoPassFixture
         public int AddressQueries { get; private set; }
         public int FailQueries { get; set; }
 
+        // Moves the listener's clock, for caches and windows.
+        public TimeSpan ClockOffset { get; set; }
+        public TimeSpan? Budget { get; set; }
+        public bool ScanIncomplete { get; set; }
+        internal override DateTimeOffset UtcNow => DateTimeOffset.UtcNow + ClockOffset;
+        internal override TimeSpan ReconciliationBudget => Budget ?? base.ReconciliationBudget;
+        public int SelectionRefreshes { get; private set; }
+        internal override void ForgetSelection(ZanoWalletGroup walletGroup) => SelectionRefreshes++;
+        internal override bool IsScanIncomplete(string cryptoCode) => ScanIncomplete || base.IsScanIncomplete(cryptoCode);
+
+        // Polls at the real interval on the listener's clock.
+        public async Task PollAsync(int passes, Action? afterEach = null)
+        {
+            for (var i = 0; i < passes; i++)
+            {
+                Endpoints.StartPass();
+                await RunAsync();
+                afterEach?.Invoke();
+                ClockOffset += TimeSpan.FromSeconds(15);
+            }
+        }
+
         public Task RunAsync() => UpdateAllPaymentStatesForWalletGroupAsync(Configuration().GroupByWallet().Single(), TestContext.Current.CancellationToken);
 
         internal override Task<InvoiceEntity[]> GetReconciliationInvoices(PaymentMethodId paymentMethodId, CancellationToken cancellationToken)
@@ -218,6 +240,15 @@ internal static class ZanoPassFixture
         public List<ZanoTransfer> WalletReceipts { get; init; } = [];
         public HashSet<string> DaemonLacks { get; } = [];
         public HashSet<string> DaemonFailsOn { get; } = [];
+
+        // Transactions older than the wallet's history window: only a lookup finds them.
+        public HashSet<string> DaemonKnows { get; } = [];
+        public Dictionary<string, int> DaemonLookups { get; } = [];
+
+        // After this many lookups per pass (chain anchor aside) the daemon hangs.
+        public int? DaemonAnswersPerPass { get; set; }
+        private int _daemonAnswers;
+        public void StartPass() => _daemonAnswers = 0;
         public HashSet<string> WalletStillLists { get; } = [];
         public string? AddressError { get; set; }
         public Dictionary<string, int> Calls { get; } = [];
@@ -250,12 +281,17 @@ internal static class ZanoPassFixture
                     break;
                 case "get_tx_details":
                     var hash = parameters.Value<string>("tx_hash")!;
+                    DaemonLookups[hash] = DaemonLookups.GetValueOrDefault(hash) + 1;
+                    if (hash != AnchorTx && _daemonAnswers++ >= DaemonAnswersPerPass)
+                    {
+                        await Task.Delay(Timeout.Infinite, cancellationToken);
+                    }
                     if (DaemonFailsOn.Contains(hash))
                     {
                         body = new { result = new { status = "BUSY" } };
                         break;
                     }
-                    var known = hash == AnchorTx ? DaemonHasAnchor : !DaemonLacks.Contains(hash) && WalletReceipts.Any(r => r.TxHash == hash);
+                    var known = hash == AnchorTx ? DaemonHasAnchor : !DaemonLacks.Contains(hash) && (DaemonKnows.Contains(hash) || WalletReceipts.Any(r => r.TxHash == hash));
                     body = known
                         ? new { result = new { status = "OK", tx_info = new { id = hash, keeper_block = AnchorHeight } } }
                         : new { error = new { code = -14, message = "tx is not found" } };

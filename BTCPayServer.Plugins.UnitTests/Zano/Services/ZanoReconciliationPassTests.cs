@@ -178,7 +178,7 @@ public class ZanoReconciliationPassTests
     public async Task APassAboveTheLimitChangesNothingAndNotifiesOnce()
     {
         var logger = new CapturingLogger();
-        var invoices = LostPayments(ZanoListener.MaxUnaccountedPerPass + 1);
+        var invoices = LostPayments(ZanoListener.MaxUnapprovedLosses + 1);
         var before = invoices.Select(i => i.GetPayments(false).Single().Details.ToString()).ToArray();
         var listener = new PassListener(new FakeRpc(), invoices, logger);
 
@@ -204,7 +204,7 @@ public class ZanoReconciliationPassTests
     public async Task APassAtTheLimitProceeds()
     {
         var logger = new CapturingLogger();
-        var invoices = LostPayments(ZanoListener.MaxUnaccountedPerPass);
+        var invoices = LostPayments(ZanoListener.MaxUnapprovedLosses);
         var listener = new PassListener(new FakeRpc(), invoices, logger);
 
         await listener.RunAsync();

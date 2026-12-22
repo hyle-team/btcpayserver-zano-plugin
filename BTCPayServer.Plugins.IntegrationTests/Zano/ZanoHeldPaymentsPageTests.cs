@@ -58,5 +58,5 @@ public class ZanoHeldPaymentsPageTests(ITestOutputHelper helper) : ZanoIntegrati
 
     private static void Hold(ZanoUnaccountingHold hold, params int[] payments) =>
         hold.Decide("wallet", payments.Select(n => new ZanoHeldPayment("ZANO", $"tx-{n}#pid", $"invoice-{n}", "Settled", $"tx-{n}", 1.5m, "ZANO")).ToList(),
-            ZanoListener.MaxUnaccountedPerPass, DateTimeOffset.UtcNow);
+            ZanoListener.MaxUnapprovedLosses, DateTimeOffset.UtcNow);
 }

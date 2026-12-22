@@ -24,8 +24,8 @@
 @if (Model.ToReview.Count > 0)
 {
     <p>
-        These settled payments are missing from both the Zano daemon and the wallet. More than @Model.Limit went missing at
-        once, so none was changed. That is usually a faulty or wrong node, not a real loss.
+        These settled payments are missing from both the Zano daemon and the wallet. More than @Model.Limit went missing within
+        an hour, so these were not changed. That is usually a faulty or wrong node, not a real loss.
     </p>
     <div class="alert alert-warning">
         Check first that the daemon and the wallet are synchronized and on the same chain. Accept the loss only if these

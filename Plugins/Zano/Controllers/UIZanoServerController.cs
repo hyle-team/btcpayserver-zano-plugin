@@ -39,7 +39,7 @@ namespace BTCPayServer.Plugins.Zano.Controllers
             var held = _hold.GetHeld(DateTimeOffset.UtcNow);
             return View("/Views/Zano/HeldPayments.cshtml", new HeldPaymentsViewModel
             {
-                Limit = ZanoListener.MaxUnaccountedPerPass,
+                Limit = ZanoListener.MaxUnapprovedLosses,
                 ToReview = held.Where(h => !h.Approved).Select(h => h.Payment).Take(MaxPaymentsPerForm).ToList(),
                 ToReviewTotal = held.Count(h => !h.Approved),
                 Approved = held.Where(h => h.Approved).Select(h => h.Payment).ToList()

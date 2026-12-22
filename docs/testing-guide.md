@@ -142,7 +142,7 @@ See the repository README for the integration suite's node and wallet requiremen
 | "Synced: False" | Daemon still syncing — wait or use a synced remote node |
 | Invoice shows no Zano option | Zano not enabled for this store |
 | Payment not detected | Check wallet sync, paged get_recent_txs_and_info2 results, and matching payment ID and asset |
-| "Zano reconciliation is on hold" | More than 3 settled payments are missing from the daemon and the wallet. Check both first, then see Server Settings > Zano reconciliation |
+| "Zano reconciliation is on hold" | More than 3 settled payments went missing from the daemon and the wallet within an hour. Check both first, then see Server Settings > Zano reconciliation |
 | Wrong amount displayed | Divisibility issue (should be 12 decimal places) |
 | Address doesn't start with iZ | Integrated address generation failed — check make_integrated_address RPC |
 

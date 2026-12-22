@@ -3,6 +3,7 @@ using BTCPayServer.Payments;
 using BTCPayServer.Plugins.Zano.Services;
 using BTCPayServer.Services.Invoices;
 
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Hosting;
 
 using Xunit;
@@ -56,6 +57,27 @@ public class ZanoReconciliationQueryTests(ITestOutputHelper helper) : ZanoIntegr
         var selected = await listener.SelectReconciliationInvoiceIds(method, now, TestContext.Current.CancellationToken);
 
         Assert.Equal(["late", "late-invalid", "marked"], selected.Order());
+    }
+
+    // While the closed invoices cannot be read, no lost payment is marked.
+    [Fact]
+    public async Task AFailedSelectionIsRememberedUntilOneSucceeds()
+    {
+        await using var server = CreateServerTester(newDb: true);
+        await server.StartAsync();
+        var repository = server.PayTester.GetService<InvoiceRepository>();
+        var method = PaymentTypes.CHAIN.GetPaymentMethodId("ZANO");
+        var listener = server.PayTester.GetService<IEnumerable<IHostedService>>().OfType<ZanoListener>().Single();
+        var token = TestContext.Current.CancellationToken;
+        using var db = repository.DbContextFactory.CreateContext();
+
+        await db.Database.ExecuteSqlRawAsync("ALTER TABLE \"Payments\" RENAME COLUMN \"Blob2\" TO \"Moved\"", token);
+        Assert.Empty(await listener.SelectReconciliationInvoiceIds(method, DateTimeOffset.UtcNow, token));
+        Assert.True(listener.IsScanIncomplete("ZANO"));
+
+        await db.Database.ExecuteSqlRawAsync("ALTER TABLE \"Payments\" RENAME COLUMN \"Moved\" TO \"Blob2\"", token);
+        Assert.Empty(await listener.SelectReconciliationInvoiceIds(method, DateTimeOffset.UtcNow, token));
+        Assert.False(listener.IsScanIncomplete("ZANO"));
     }
 
     [Fact]

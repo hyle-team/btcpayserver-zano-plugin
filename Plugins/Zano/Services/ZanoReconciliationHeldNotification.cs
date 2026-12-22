@@ -7,10 +7,11 @@ using Microsoft.AspNetCore.Routing;
 
 namespace BTCPayServer.Plugins.Zano.Services
 {
-    // Operator-facing signal that a pass hit ZanoListener.MaxUnaccountedPerPass and held
-    // payments. Sent to server admins, not to stores: the hold spans every store on the
-    // wallet, and only the operator can fix the daemon or wallet endpoint or accept the
-    // loss. The link leads to the page that does the latter.
+    // Operator-facing signal that more payments were lost than
+    // ZanoListener.MaxUnapprovedLosses allows and are on hold. Sent to server admins, not
+    // to stores: the hold spans every store on the wallet, and only the operator can fix
+    // the daemon or wallet endpoint or accept the loss. The link leads to the page that
+    // does the latter.
     public class ZanoReconciliationHeldNotification : BaseNotification
     {
         private const string TYPE = "zano-reconciliation-held";
@@ -37,7 +38,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                 vm.Type = n.NotificationType;
                 vm.Body =
                     $"Zano reconciliation is on hold: {n.PaymentCount} settled {(n.PaymentCount == 1 ? "payment looks" : "payments look")} lost. " +
-                    $"{(n.PaymentCount == 1 ? "It was" : "They were")} not changed, because more than {n.Limit} were lost at once. Check that the Zano daemon and wallet are healthy and on the same chain. " +
+                    $"{(n.PaymentCount == 1 ? "It was" : "They were")} not changed, because more than {n.Limit} went missing within an hour. Check that the Zano daemon and wallet are healthy and on the same chain. " +
                     "If the loss is real, review and accept it.";
                 vm.ActionLink = _linkGenerator.GetPathByAction(
                     nameof(UIZanoServerController.HeldPayments), "UIZanoServer", null, _options.RootPath);

@@ -25,8 +25,8 @@ namespace BTCPayServer.Plugins.Zano.Services
         // follows the wallet's chain.
         public long Inconclusive { get; set; }
 
-        // Settled payments marked Unaccounted, and those left alone because the pass
-        // exceeded the limit. A held payment is counted again by every pass that holds it.
+        // Settled payments marked Unaccounted, and those left alone because more were lost
+        // than the limit allows. A held payment is counted again by every pass that holds it.
         public long Unaccounted { get; set; }
         public long Held { get; set; }
 
