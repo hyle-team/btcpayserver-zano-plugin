@@ -1,32 +1,19 @@
-using System.Net;
-
 using BTCPayServer.Abstractions.Contracts;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
 using BTCPayServer.Logging;
-using BTCPayServer.Payments;
-using BTCPayServer.Plugins.Zano;
 using BTCPayServer.Plugins.Zano.Configuration;
-using BTCPayServer.Plugins.Zano.Payments;
 using BTCPayServer.Plugins.Zano.RPC;
 using BTCPayServer.Plugins.Zano.RPC.Models;
 using BTCPayServer.Plugins.Zano.Services;
-using BTCPayServer.Services.Invoices;
 using BTCPayServer.Services.Notifications;
 
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
-using Moq;
-
-using NBitcoin;
-
-using NBXplorer;
-
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
-
 using Xunit;
+
+using static BTCPayServer.Plugins.UnitTests.Zano.Services.ZanoPassFixture;
 
 namespace BTCPayServer.Plugins.UnitTests.Zano.Services;
 
@@ -34,10 +21,7 @@ namespace BTCPayServer.Plugins.UnitTests.Zano.Services;
 // fake wallet and daemon.
 public class ZanoReconciliationPassTests
 {
-    private const long WalletHeight = 1000;
-    private const long AnchorHeight = 985;
     private static readonly DateTimeOffset Now = DateTimeOffset.FromUnixTimeSeconds(1_800_000_000);
-    private static readonly string AnchorTx = new('a', 64);
 
     // Twenty ticks during one slow pass leave one waiting pass, not twenty.
     [Fact]
@@ -121,7 +105,7 @@ public class ZanoReconciliationPassTests
             // The running pass, one merged tick, three state changes.
             await listener.PassStarted(5);
             Assert.Equal(["wallet-1", "wallet-1"], listener.Passes.Where(p => p == "wallet-1"));
-            Assert.Equal(3, listener.Passes.Count(p => p == GatedListener.ConfiguredWallet));
+            Assert.Equal(3, listener.Passes.Count(p => p == ConfiguredWallet));
         }
         finally
         {
@@ -322,82 +306,10 @@ public class ZanoReconciliationPassTests
 
     private static ZanoWalletPollEvent Poll(string walletKey) => new() { WalletKey = walletKey, CryptoCodes = ["ZANO"] };
 
-    private static string Tx(int n) => n.ToString("x64");
-    private static string Pid(int n) => (0xabcdef0000000000UL + (ulong)n).ToString("x16");
-
-    private static ZanoTransfer Receipt(int n) => new()
-    {
-        TxHash = Tx(n),
-        Height = AnchorHeight,
-        SubtransfersByPid = [new() { PaymentId = Pid(n), Subtransfers = [new() { Amount = 1_000_000_000_000m, AssetId = ZanoAssets.NativeAssetId, IsIncome = true }] }]
-    };
-
-    // Settled payments one joint miss short of the drop threshold, which the fake
-    // endpoints no longer know about.
-    private static InvoiceEntity[] LostPayments(int count) =>
-        Enumerable.Range(1, count).Select(n => Invoice(n, InvoiceStatus.Settled, PaymentStatus.Settled, missingPolls: 4)).ToArray();
-
-    private static InvoiceEntity Invoice(int n, InvoiceStatus status, PaymentStatus paymentStatus, int missingPolls)
-    {
-        var pmi = PaymentTypes.CHAIN.GetPaymentMethodId("ZANO");
-        var serializer = BlobSerializer.CreateSerializer().Serializer;
-        var invoice = new InvoiceEntity { Id = $"invoice-{n}", StoreId = "store", Status = status, Currency = "ZANO", SpeedPolicy = SpeedPolicy.MediumSpeed };
-        invoice.AddRate(new("ZANO", "ZANO"), 1m);
-#pragma warning disable CS0618
-        invoice.Payments = [];
-#pragma warning restore CS0618
-        invoice.SetPaymentPrompt(pmi, new PaymentPrompt
-        {
-            Currency = "ZANO",
-            Divisibility = 12,
-            Details = JObject.FromObject(new ZanoOnChainPaymentMethodDetails { PaymentId = Pid(n), AssetId = ZanoAssets.NativeAssetId }, serializer)
-        });
-#pragma warning disable CS0618
-        invoice.Payments.Add(new PaymentEntity
-        {
-            Id = $"{Tx(n)}#{Pid(n)}",
-            PaymentMethodId = pmi,
-            Currency = "ZANO",
-            Value = 1m,
-            Status = paymentStatus,
-            ReceivedTime = DateTimeOffset.UtcNow,
-            InvoiceEntity = invoice,
-            Details = JToken.FromObject(new ZanoPaymentData
-            {
-                PaymentId = Pid(n),
-                TransactionId = Tx(n),
-                AssetId = ZanoAssets.NativeAssetId,
-                BlockHeight = AnchorHeight,
-                MissingPollCount = missingPolls,
-                SettledAt = paymentStatus == PaymentStatus.Settled ? DateTimeOffset.UtcNow.ToUnixTimeSeconds() : null
-            }, serializer)
-        });
-#pragma warning restore CS0618
-        return invoice;
-    }
-
-    private static ZanoConfiguration Configuration() => new()
-    {
-        ZanoConfigurationItems = new()
-        {
-            ["ZANO"] = new() { DaemonRpcUri = new Uri("http://daemon.invalid"), InternalWalletRpcUri = new Uri(GatedListener.ConfiguredWallet) }
-        }
-    };
-
-    private static ZanoRpcProvider Rpc(HttpMessageHandler handler)
-    {
-        var factory = new Mock<IHttpClientFactory>();
-        factory.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(handler, false));
-        var rpc = new ZanoRpcProvider(Configuration(), new EventAggregator(new Logs()), factory.Object, NullLogger<JsonRpcClient>.Instance);
-        rpc.Summaries["ZANO"] = new ZanoRpcProvider.ZanoSummary { Synced = true, WalletAvailable = true, WalletHeight = WalletHeight, CurrentHeight = WalletHeight };
-        return rpc;
-    }
-
     // Records which passes start and holds them until released.
-    private sealed class GatedListener(EventAggregator events) : ZanoListener(null, events, Rpc(new FakeRpc()), Configuration(),
+    private sealed class GatedListener(EventAggregator events) : ZanoListener(null, events, Rpc(new FakeRpc()), ZanoPassFixture.Configuration(),
         null, NullLogger<ZanoListener>.Instance, null, null, null)
     {
-        public const string ConfiguredWallet = "http://wallet.invalid/";
         private readonly TaskCompletionSource _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly List<string> _passes = [];
 
@@ -439,106 +351,5 @@ public class ZanoReconciliationPassTests
                 throw new InvalidOperationException("pass failed");
             }
         }
-    }
-
-    // Runs real passes; invoices, payment writes and notifications stay in memory.
-    private sealed class PassListener(FakeRpc rpc, InvoiceEntity[] invoices, ILogger<ZanoListener> logger, ZanoSpecificBtcPayNetwork network, ZanoRpcProvider provider)
-        : ZanoListener(null, new EventAggregator(new Logs()), provider, Configuration(),
-            new BTCPayNetworkProvider([network], new NBXplorerNetworkProvider(ChainName.Regtest), new Logs()), logger,
-            new PaymentMethodHandlerDictionary([new ZanoPaymentMethodHandler(network, provider, null)]), null, null)
-    {
-        public PassListener(FakeRpc rpc, InvoiceEntity[] invoices, ILogger<ZanoListener> logger)
-            : this(rpc, invoices, logger, new ZanoSpecificBtcPayNetwork { CryptoCode = "ZANO", Divisibility = 12, AssetId = ZanoAssets.NativeAssetId, IsNative = true }, Rpc(rpc))
-        {
-        }
-
-        public List<PaymentEntity> Updated { get; } = [];
-        public List<(INotificationScope Scope, BaseNotification Notification)> Sent { get; } = [];
-        public int FailSends { get; set; }
-        public FakeRpc Endpoints { get; } = rpc;
-
-        public Task RunAsync() => UpdateAllPaymentStatesForWalletGroupAsync(Configuration().GroupByWallet().Single(), TestContext.Current.CancellationToken);
-
-        internal override Task<InvoiceEntity[]> GetReconciliationInvoices(PaymentMethodId paymentMethodId, CancellationToken cancellationToken)
-            => Task.FromResult(invoices);
-
-        internal override Task UpdatePaymentsAsync(List<PaymentEntity> payments)
-        {
-            Updated.AddRange(payments);
-            return Task.CompletedTask;
-        }
-
-        internal override Task SendNotificationAsync(INotificationScope scope, BaseNotification notification)
-        {
-            if (FailSends-- > 0)
-            {
-                throw new InvalidOperationException("store unavailable");
-            }
-            Sent.Add((scope, notification));
-            return Task.CompletedTask;
-        }
-    }
-
-    // Wallet and daemon in one: the wallet's history holds the anchor plus WalletReceipts,
-    // the daemon knows exactly those transactions.
-    private sealed class FakeRpc : HttpMessageHandler
-    {
-        public bool DaemonHasAnchor { get; init; } = true;
-        public List<ZanoTransfer> WalletReceipts { get; init; } = [];
-
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var payload = JObject.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
-            var parameters = payload["params"]!;
-            object body;
-            switch (payload.Value<string>("method"))
-            {
-                case "get_recent_txs_and_info2":
-                    List<ZanoTransfer> rows = [new() { TxHash = AnchorTx, Height = AnchorHeight }, .. WalletReceipts];
-                    body = new { result = new GetRecentTxsAndInfo2Response { Transfers = rows } };
-                    break;
-                case "get_bulk_payments":
-                    body = new { result = new { } };
-                    break;
-                case "get_tx_details":
-                    var hash = parameters.Value<string>("tx_hash");
-                    var known = hash == AnchorTx ? DaemonHasAnchor : WalletReceipts.Any(r => r.TxHash == hash);
-                    body = known
-                        ? new { result = new { status = "OK", tx_info = new { id = hash, keeper_block = AnchorHeight } } }
-                        : new { error = new { code = -14, message = "tx is not found" } };
-                    break;
-                case "get_blocks_details":
-                    var start = parameters.Value<long>("height_start");
-                    body = new
-                    {
-                        result = new
-                        {
-                            status = "OK",
-                            blocks = Enumerable.Range(0, parameters.Value<int>("count")).Select(i => start + i).Where(h => h < WalletHeight).Select(h => new
-                            {
-                                height = h,
-                                id = h.ToString("x64"),
-                                prev_id = (h - 1).ToString("x64"),
-                                is_orphan = false,
-                                transactions_details = h == AnchorHeight ? WalletReceipts.Select(r => new { id = r.TxHash }).ToArray() : []
-                            })
-                        }
-                    };
-                    break;
-                default:
-                    throw new InvalidOperationException("Unexpected RPC.");
-            }
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(body)) };
-        }
-    }
-
-    private sealed class CapturingLogger : ILogger<ZanoListener>
-    {
-        public List<(LogLevel Level, string Message)> Entries { get; } = [];
-        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-        public bool IsEnabled(LogLevel logLevel) => true;
-        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
-            => Entries.Add((logLevel, formatter(state, exception)));
     }
 }

@@ -1,6 +1,5 @@
 using System.Net;
 
-using BTCPayServer.Client.Models;
 using BTCPayServer.Logging;
 using BTCPayServer.Plugins.Zano;
 using BTCPayServer.Plugins.Zano.Configuration;
@@ -21,32 +20,6 @@ namespace BTCPayServer.Plugins.UnitTests.Zano.Services;
 public class ZanoReconciliationGuardTests
 {
     private static readonly DateTimeOffset Now = DateTimeOffset.FromUnixTimeSeconds(1_800_000_000);
-
-    // Late payments: an expired or invalid invoice is scanned only while its monitoring window is open.
-    [Theory]
-    [InlineData(InvoiceStatus.Expired, 60, true)]
-    [InlineData(InvoiceStatus.Expired, -1, false)]
-    [InlineData(InvoiceStatus.Expired, 0, false)]
-    [InlineData(InvoiceStatus.New, 60, false)]
-    [InlineData(InvoiceStatus.Settled, 60, false)]
-    [InlineData(InvoiceStatus.Processing, 60, false)]
-    [InlineData(InvoiceStatus.Invalid, 60, true)]
-    [InlineData(InvoiceStatus.Invalid, 0, false)]
-    public void AcceptsLatePayment_OnlyExpiredOrInvalidInsideMonitoringWindow(InvoiceStatus status, int monitoringSecondsLeft, bool expected)
-    {
-        Assert.Equal(expected, ZanoListener.AcceptsLatePayment(status, Now.AddSeconds(monitoringSecondsLeft), Now));
-    }
-
-    [Theory]
-    [InlineData("1800000060", true)]
-    [InlineData("1799999999", false)]
-    [InlineData("1800000000", false)]
-    [InlineData(null, true)]
-    [InlineData("2026-12-21T19:00:00Z", true)]
-    public void MayStillAcceptLatePayment_ReadsUnixSecondsAndKeepsUnparseableRows(string? raw, bool expected)
-    {
-        Assert.Equal(expected, ZanoListener.MayStillAcceptLatePayment(raw, Now));
-    }
 
     // Chain anchor selection: newest confirmed transfer at least 10 blocks deep;
     // the oldest confirmed one when none is that deep; none without a confirmed row.

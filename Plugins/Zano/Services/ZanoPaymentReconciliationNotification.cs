@@ -7,8 +7,8 @@ using Microsoft.AspNetCore.Routing;
 
 namespace BTCPayServer.Plugins.Zano.Services
 {
-    // Merchant-facing signal for reconciliation events on a SETTLED invoice. BTCPay
-    // has no path out of Settled, so the invoice keeps its status; without this the
+    // Merchant-facing signal for reconciliation events on a closed invoice. BTCPay has no
+    // path out of Settled, so the invoice keeps its status; without this the
     // only trace of a vanished payment would be an Unaccounted row (visible only on
     // explicit inspection) and a server log a hosted merchant never sees. Store-scoped
     // dashboard notifications are the channel BTCPay itself uses for "needs a human"
@@ -51,7 +51,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                         $"Zano payment on {InvoiceState(n).ToUpperInvariant()} invoice {n.InvoiceId} disappeared from the chain and mempool " +
                         $"(tx {Short(n.TransactionId)}). The invoice stays {InvoiceState(n).ToLowerInvariant()}; review before fulfilling.",
                     Kind.ConfirmationsRegressed =>
-                        $"Zano payment on SETTLED invoice {n.InvoiceId} fell below its confirmation policy " +
+                        $"Zano payment on {InvoiceState(n).ToUpperInvariant()} invoice {n.InvoiceId} fell below its confirmation policy " +
                         $"(tx {Short(n.TransactionId)}, {n.Confirmations} conf) — likely a chain reorganization. Review before fulfilling.",
                     Kind.PaymentRestored when n.BlockHeight > 0 =>
                         $"Previously lost Zano payment on invoice {n.InvoiceId} is back on chain " +
@@ -90,9 +90,9 @@ namespace BTCPayServer.Plugins.Zano.Services
         // the identifier is stable across crashes and retries.
         public string Episode { get; set; }
 
-        // BTCPay's notification store de-duplicates on Identifier: one row per
-        // (kind, invoice, tx, episode). Repeated polls of the same episode cannot
-        // spam; a new episode is a new alert.
+        // One per (kind, invoice, tx, episode). BTCPay stores a row for every send and
+        // does not de-duplicate on this; repeats are prevented by the alert outbox in the
+        // payment row, which removes a record once it is delivered.
         public override string Identifier => $"{TYPE}_{EventKind}_{InvoiceId}_{TransactionId}_{Episode}";
         public override string NotificationType => TYPE;
     }

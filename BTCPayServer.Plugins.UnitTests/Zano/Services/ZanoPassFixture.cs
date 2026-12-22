@@ -1,0 +1,296 @@
+using System.Net;
+
+using BTCPayServer.Abstractions.Contracts;
+using BTCPayServer.Client.Models;
+using BTCPayServer.Data;
+using BTCPayServer.Logging;
+using BTCPayServer.Payments;
+using BTCPayServer.Plugins.Zano;
+using BTCPayServer.Plugins.Zano.Configuration;
+using BTCPayServer.Plugins.Zano.Payments;
+using BTCPayServer.Plugins.Zano.RPC;
+using BTCPayServer.Plugins.Zano.RPC.Models;
+using BTCPayServer.Plugins.Zano.Services;
+using BTCPayServer.Services.Invoices;
+using BTCPayServer.Services.Notifications;
+
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
+using Moq;
+
+using NBitcoin;
+
+using NBXplorer;
+
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+
+using Xunit;
+
+namespace BTCPayServer.Plugins.UnitTests.Zano.Services;
+
+// Whole passes against a fake wallet, daemon and database.
+internal static class ZanoPassFixture
+{
+    public const string ConfiguredWallet = "http://wallet.invalid/";
+    public const long WalletHeight = 1000;
+    public const long AnchorHeight = 985;
+    public const string OtherAsset = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    public static readonly string AnchorTx = new('a', 64);
+
+    public static string Tx(int n) => n.ToString("x64");
+    public static string Pid(int n) => (0xabcdef0000000000UL + (ulong)n).ToString("x16");
+
+    public static ZanoTransfer Receipt(int n, string? asset = null) => new()
+    {
+        TxHash = Tx(n),
+        Height = AnchorHeight,
+        SubtransfersByPid = [new() { PaymentId = Pid(n), Subtransfers = [new() { Amount = 1_000_000_000_000m, AssetId = asset ?? ZanoAssets.NativeAssetId, IsIncome = true }] }]
+    };
+
+    // Settled payments one joint miss short of the drop threshold, which the fake
+    // endpoints no longer know about.
+    public static InvoiceEntity[] LostPayments(int count, InvoiceStatus status = InvoiceStatus.Settled) =>
+        Enumerable.Range(1, count).Select(n => Invoice(n, status, PaymentStatus.Settled, missingPolls: 4)).ToArray();
+
+    public static PaymentEntity Payment(this InvoiceEntity invoice) => invoice.GetPayments(false).Single();
+
+    // An invoice long past its monitoring date, with nothing recorded.
+    public static InvoiceEntity OldInvoice(int n, InvoiceStatus status = InvoiceStatus.Expired)
+    {
+        var invoice = Invoice(n, status, null);
+        invoice.InvoiceTime = DateTimeOffset.UtcNow.AddDays(-400);
+        invoice.ExpirationTime = DateTimeOffset.UtcNow.AddDays(-399);
+        invoice.MonitoringExpiration = DateTimeOffset.UtcNow.AddDays(-398);
+        return invoice;
+    }
+
+    public static string Address(string paymentId) => $"iZ{paymentId}";
+
+    public static InvoiceEntity Invoice(int n, InvoiceStatus status, PaymentStatus? paymentStatus, int missingPolls = 0)
+    {
+        var pmi = PaymentTypes.CHAIN.GetPaymentMethodId("ZANO");
+        var serializer = BlobSerializer.CreateSerializer().Serializer;
+        var invoice = new InvoiceEntity { Id = $"invoice-{n}", StoreId = "store", Status = status, Currency = "ZANO", SpeedPolicy = SpeedPolicy.MediumSpeed };
+        invoice.AddRate(new("ZANO", "ZANO"), 1m);
+#pragma warning disable CS0618
+        invoice.Payments = [];
+#pragma warning restore CS0618
+        invoice.SetPaymentPrompt(pmi, new PaymentPrompt
+        {
+            Currency = "ZANO",
+            Divisibility = 12,
+            Destination = Address(Pid(n)),
+            Details = JObject.FromObject(new ZanoOnChainPaymentMethodDetails { PaymentId = Pid(n), AssetId = ZanoAssets.NativeAssetId }, serializer)
+        });
+        if (paymentStatus is not { } recordedStatus)
+        {
+            return invoice;
+        }
+#pragma warning disable CS0618
+        invoice.Payments.Add(new PaymentEntity
+        {
+            Id = $"{Tx(n)}#{Pid(n)}",
+            PaymentMethodId = pmi,
+            Currency = "ZANO",
+            Value = 1m,
+            Status = recordedStatus,
+            ReceivedTime = DateTimeOffset.UtcNow,
+            InvoiceEntity = invoice,
+            Details = JToken.FromObject(new ZanoPaymentData
+            {
+                PaymentId = Pid(n),
+                TransactionId = Tx(n),
+                AssetId = ZanoAssets.NativeAssetId,
+                BlockHeight = AnchorHeight,
+                MissingPollCount = missingPolls,
+                SettledAt = recordedStatus == PaymentStatus.Settled ? DateTimeOffset.UtcNow.ToUnixTimeSeconds() : null
+            }, serializer)
+        });
+#pragma warning restore CS0618
+        return invoice;
+    }
+
+    public static ZanoConfiguration Configuration() => new()
+    {
+        ZanoConfigurationItems = new()
+        {
+            ["ZANO"] = new() { DaemonRpcUri = new Uri("http://daemon.invalid"), InternalWalletRpcUri = new Uri(ConfiguredWallet) }
+        }
+    };
+
+    public static ZanoRpcProvider Rpc(HttpMessageHandler handler)
+    {
+        var factory = new Mock<IHttpClientFactory>();
+        factory.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(handler, false));
+        var rpc = new ZanoRpcProvider(Configuration(), new EventAggregator(new Logs()), factory.Object, NullLogger<JsonRpcClient>.Instance);
+        rpc.Summaries["ZANO"] = new ZanoRpcProvider.ZanoSummary { Synced = true, WalletAvailable = true, WalletHeight = WalletHeight, CurrentHeight = WalletHeight };
+        return rpc;
+    }
+
+    // Runs real passes; invoices, payment writes and notifications stay in memory. scanned
+    // is what core and the reconciliation selection return, Database what a lookup finds.
+    public sealed class PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener> logger, ZanoSpecificBtcPayNetwork network, ZanoRpcProvider provider)
+        : ZanoListener(null, new EventAggregator(new Logs()), provider, Configuration(),
+            new BTCPayNetworkProvider([network], new NBXplorerNetworkProvider(ChainName.Regtest), new Logs()), logger,
+            new PaymentMethodHandlerDictionary([new ZanoPaymentMethodHandler(network, provider, null)]), null, null)
+    {
+        public PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener>? logger = null)
+            : this(rpc, scanned, logger ?? new CapturingLogger(),
+                new ZanoSpecificBtcPayNetwork { CryptoCode = "ZANO", Divisibility = 12, AssetId = ZanoAssets.NativeAssetId, IsNative = true }, Rpc(rpc))
+        {
+        }
+
+        public List<PaymentEntity> Updated { get; } = [];
+        public List<(INotificationScope Scope, BaseNotification Notification)> Sent { get; } = [];
+        public int FailSends { get; set; }
+        public int FailUpdates { get; set; }
+        public FakeRpc Endpoints { get; } = rpc;
+        public InvoiceEntity[] Scanned { get; set; } = scanned;
+
+        public List<InvoiceEntity> Database { get; } = [];
+        public List<PaymentData> Recorded { get; } = [];
+        public int RecordedQueries { get; private set; }
+        public int AddressQueries { get; private set; }
+        public int FailQueries { get; set; }
+
+        public Task RunAsync() => UpdateAllPaymentStatesForWalletGroupAsync(Configuration().GroupByWallet().Single(), TestContext.Current.CancellationToken);
+
+        internal override Task<InvoiceEntity[]> GetReconciliationInvoices(PaymentMethodId paymentMethodId, CancellationToken cancellationToken)
+            => Task.FromResult(Scanned);
+
+        internal override Task<HashSet<string>> FindRecordedPaymentsAsync(string[] paymentIds, CancellationToken cancellationToken)
+        {
+            RecordedQueries++;
+            if (FailQueries-- > 0)
+            {
+                throw new InvalidOperationException("database unavailable");
+            }
+            var known = Recorded.Select(p => p.Id).Concat(Database.SelectMany(i => i.GetPayments(false)).Select(p => p.Id));
+            return Task.FromResult(known.Intersect(paymentIds).ToHashSet());
+        }
+
+        internal override Task<List<(string Address, string PaymentMethodId, string InvoiceId)>> FindInvoicesByAddressAsync(string[] addresses, CancellationToken cancellationToken)
+        {
+            AddressQueries++;
+            var method = PaymentTypes.CHAIN.GetPaymentMethodId("ZANO");
+            return Task.FromResult(Database.Select(i => (i.GetPaymentPrompt(method)!.Destination, method.ToString(), i.Id))
+                .Where(row => addresses.Contains(row.Destination)).ToList());
+        }
+
+        internal override Task<InvoiceEntity[]> LoadInvoicesAsync(string[] invoiceIds, CancellationToken cancellationToken)
+            => Task.FromResult(Database.Where(i => invoiceIds.Contains(i.Id)).ToArray());
+
+        internal override Task<PaymentEntity> AddPaymentAsync(PaymentData payment, string transactionId)
+        {
+            Recorded.Add(payment);
+            // Null is core's answer for "already there": no received-payment event.
+            return Task.FromResult<PaymentEntity>(null!);
+        }
+
+        internal override Task UpdatePaymentsAsync(List<PaymentEntity> payments)
+        {
+            if (FailUpdates-- > 0)
+            {
+                throw new InvalidOperationException("database unavailable");
+            }
+            Updated.AddRange(payments);
+            return Task.CompletedTask;
+        }
+
+        internal override Task SendNotificationAsync(INotificationScope scope, BaseNotification notification)
+        {
+            if (FailSends-- > 0)
+            {
+                throw new InvalidOperationException("store unavailable");
+            }
+            Sent.Add((scope, notification));
+            return Task.CompletedTask;
+        }
+    }
+
+    // Wallet and daemon in one: the wallet's history holds the anchor plus WalletReceipts,
+    // the daemon knows exactly those transactions, except the ones in DaemonLacks.
+    public sealed class FakeRpc : HttpMessageHandler
+    {
+        public bool DaemonHasAnchor { get; set; } = true;
+        public List<ZanoTransfer> WalletReceipts { get; init; } = [];
+        public HashSet<string> DaemonLacks { get; } = [];
+        public HashSet<string> DaemonFailsOn { get; } = [];
+        public HashSet<string> WalletStillLists { get; } = [];
+        public string? AddressError { get; set; }
+        public Dictionary<string, int> Calls { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var payload = JObject.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            var parameters = payload["params"]!;
+            var method = payload.Value<string>("method")!;
+            Calls[method] = Calls.GetValueOrDefault(method) + 1;
+            object body;
+            switch (method)
+            {
+                case "get_recent_txs_and_info2":
+                    List<ZanoTransfer> rows = [new() { TxHash = AnchorTx, Height = AnchorHeight }, .. WalletReceipts];
+                    body = new { result = new GetRecentTxsAndInfo2Response { Transfers = rows.Skip(parameters.Value<int>("offset")).Take(parameters.Value<int>("count")).ToList() } };
+                    break;
+                case "get_bulk_payments":
+                    body = new { result = new { payments = WalletStillLists.Select(tx => new { tx_hash = tx }) } };
+                    break;
+                case "make_integrated_address":
+                    if (AddressError != null)
+                    {
+                        body = JObject.Parse(AddressError);
+                        break;
+                    }
+                    var paymentId = parameters.Value<string>("payment_id")!;
+                    body = new { result = new { integrated_address = Address(paymentId), payment_id = paymentId } };
+                    break;
+                case "get_tx_details":
+                    var hash = parameters.Value<string>("tx_hash")!;
+                    if (DaemonFailsOn.Contains(hash))
+                    {
+                        body = new { result = new { status = "BUSY" } };
+                        break;
+                    }
+                    var known = hash == AnchorTx ? DaemonHasAnchor : !DaemonLacks.Contains(hash) && WalletReceipts.Any(r => r.TxHash == hash);
+                    body = known
+                        ? new { result = new { status = "OK", tx_info = new { id = hash, keeper_block = AnchorHeight } } }
+                        : new { error = new { code = -14, message = "tx is not found" } };
+                    break;
+                case "get_blocks_details":
+                    var start = parameters.Value<long>("height_start");
+                    body = new
+                    {
+                        result = new
+                        {
+                            status = "OK",
+                            blocks = Enumerable.Range(0, parameters.Value<int>("count")).Select(i => start + i).Where(h => h < WalletHeight).Select(h => new
+                            {
+                                height = h,
+                                id = h.ToString("x64"),
+                                prev_id = (h - 1).ToString("x64"),
+                                is_orphan = false,
+                                transactions_details = h == AnchorHeight ? WalletReceipts.Select(r => new { id = r.TxHash }).ToArray() : []
+                            })
+                        }
+                    };
+                    break;
+                default:
+                    throw new InvalidOperationException("Unexpected RPC.");
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(body)) };
+        }
+    }
+
+    public sealed class CapturingLogger : ILogger<ZanoListener>
+    {
+        public List<(LogLevel Level, string Message)> Entries { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => Entries.Add((logLevel, formatter(state, exception)));
+    }
+}

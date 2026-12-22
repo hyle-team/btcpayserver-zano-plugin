@@ -96,7 +96,15 @@ Built by forking the Monero BTCPay plugin and adapting it for Zano's RPC API.
 
 **Expected**: Invoice remains in "New" or shows partial payment, doesn't settle.
 
-### Test 7: Settings Persistence
+### Test 7: Late Payment
+
+1. Create an invoice with a short expiry and copy its address
+2. Wait until the invoice page shows **Expired**, then pay the exact amount
+3. Repeat with an invoice whose **Monitoring Date** has also passed
+
+**Expected**: Both payments are listed on their invoices within about 30 seconds. Both invoices read "Expired (paid late)" and appear under **Settled Late**.
+
+### Test 8: Settings Persistence
 
 1. Enable Zano, set Custom confirmation threshold to 5
 2. Save, navigate away, come back to Zano settings
@@ -134,6 +142,7 @@ See the repository README for the integration suite's node and wallet requiremen
 | "Synced: False" | Daemon still syncing — wait or use a synced remote node |
 | Invoice shows no Zano option | Zano not enabled for this store |
 | Payment not detected | Check wallet sync, paged get_recent_txs_and_info2 results, and matching payment ID and asset |
+| "Zano reconciliation is on hold" | More than 3 settled payments are missing from the daemon and the wallet. Check both |
 | Wrong amount displayed | Divisibility issue (should be 12 decimal places) |
 | Address doesn't start with iZ | Integrated address generation failed — check make_integrated_address RPC |
 

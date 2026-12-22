@@ -26,7 +26,10 @@ public class ZanoReconciliationQueryTests(ITestOutputHelper helper) : ZanoIntegr
                 ("marked", method.ToString(), "Settled", true),
                 ("unmarked", method.ToString(), "Settled", false),
                 ("other-method", "BTC-CHAIN", "Settled", true),
-                ("unsettled", method.ToString(), "New", true)
+                ("unsettled", method.ToString(), "New", true),
+                ("late", method.ToString(), "Expired", true),
+                ("late-unmarked", method.ToString(), "Expired", false),
+                ("late-invalid", method.ToString(), "Invalid", true)
             })
             {
                 var invoice = new InvoiceData
@@ -52,6 +55,37 @@ public class ZanoReconciliationQueryTests(ITestOutputHelper helper) : ZanoIntegr
 
         var selected = await listener.SelectReconciliationInvoiceIds(method, now, TestContext.Current.CancellationToken);
 
-        Assert.Equal("marked", Assert.Single(selected));
+        Assert.Equal(["late", "late-invalid", "marked"], selected.Order());
+    }
+
+    [Fact]
+    public async Task FindsRecordedPaymentsAndAddressOwnersThroughTheCoreMapping()
+    {
+        await using var server = CreateServerTester(newDb: true);
+        await server.StartAsync();
+        var repository = server.PayTester.GetService<InvoiceRepository>();
+        var method = PaymentTypes.CHAIN.GetPaymentMethodId("ZANO");
+        using (var db = repository.DbContextFactory.CreateContext())
+        {
+            var invoice = new InvoiceData { Id = "old", Created = DateTimeOffset.UtcNow.AddDays(-400), Status = "Expired", Archived = true, Blob2 = "{}" };
+            db.Invoices.Add(invoice);
+            db.AddressInvoices.Add(new AddressInvoiceData { Address = "iZold", PaymentMethodId = method.ToString(), InvoiceDataId = invoice.Id });
+            db.AddressInvoices.Add(new AddressInvoiceData { Address = "iZother", PaymentMethodId = method.ToString(), InvoiceDataId = invoice.Id });
+            db.Payments.Add(new PaymentData
+            {
+                Id = "tx#pid",
+                InvoiceData = invoice,
+                Created = invoice.Created,
+                PaymentMethodId = method.ToString(),
+                Status = PaymentStatus.Settled,
+                Blob2 = "{}"
+            });
+            await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        }
+        var listener = server.PayTester.GetService<IEnumerable<IHostedService>>().OfType<ZanoListener>().Single();
+        var token = TestContext.Current.CancellationToken;
+
+        Assert.Equal("tx#pid", Assert.Single(await listener.FindRecordedPaymentsAsync(["tx#pid", "tx#unknown"], token)));
+        Assert.Equal(("iZold", method.ToString(), "old"), Assert.Single(await listener.FindInvoicesByAddressAsync(["iZold", "iZunknown"], token)));
     }
 }

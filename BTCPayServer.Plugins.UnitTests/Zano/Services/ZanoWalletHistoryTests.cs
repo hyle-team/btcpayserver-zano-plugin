@@ -28,7 +28,7 @@ public class ZanoWalletHistoryTests
             : [Row("older", "invoice-pid", "invoice-asset")]));
         using var client = new HttpClient(transport);
 
-        var (transfers, complete) = await ReadAsync(client, TestContext.Current.CancellationToken);
+        var (transfers, complete, _) = await ReadAsync(client, TestContext.Current.CancellationToken);
 
         Assert.Contains(transfers, tx => tx.TxHash == "older");
         Assert.Equal(2, transfers.Count(tx => tx.SubtransfersByPid.Any(p => p.PaymentId == "invoice-pid")));
@@ -43,7 +43,7 @@ public class ZanoWalletHistoryTests
             .Select(i => Row($"tx-{i}", "invoice-pid")).ToList()));
         using var client = new HttpClient(transport);
 
-        var (transfers, complete) = await ReadAsync(client, TestContext.Current.CancellationToken);
+        var (transfers, complete, _) = await ReadAsync(client, TestContext.Current.CancellationToken);
 
         Assert.Equal(2000, transfers.Count);
         Assert.Equal(Enumerable.Range(0, 10).Select(i => i * 200), transport.Offsets);
@@ -61,7 +61,7 @@ public class ZanoWalletHistoryTests
             });
         using var client = new HttpClient(transport);
 
-        var (transfers, complete) = await ReadAsync(client, TestContext.Current.CancellationToken);
+        var (transfers, complete, _) = await ReadAsync(client, TestContext.Current.CancellationToken);
 
         Assert.Equal(200, transfers.Count);
         Assert.Equal(new[] { 0, 200 }, transport.Offsets);
@@ -79,7 +79,7 @@ public class ZanoWalletHistoryTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ReadAsync(client, cancelled.Token));
     }
 
-    private static Task<(List<ZanoTransfer> Transfers, bool Complete)> ReadAsync(
+    private static Task<(List<ZanoTransfer> Transfers, bool Complete, bool Failed)> ReadAsync(
         HttpClient client, CancellationToken cancellationToken = default)
     {
         var listener = new ZanoListener(null, new EventAggregator(new Logs()), null, new ZanoConfiguration(),
