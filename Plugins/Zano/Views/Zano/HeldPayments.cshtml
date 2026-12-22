@@ -1,0 +1,85 @@
+@using BTCPayServer.Abstractions.Models
+@using BTCPayServer.Plugins.Zano.Services
+@model BTCPayServer.Plugins.Zano.Controllers.UIZanoServerController.HeldPaymentsViewModel
+
+@{
+    ViewData.SetLayoutModel(new LayoutModel("ZanoReconciliation", "Zano reconciliation").SetCategory(WellKnownCategories.Server));
+    Layout = "_Layout";
+}
+
+@functions {
+    private static string Text(decimal amount) => amount.ToString("0.############", System.Globalization.CultureInfo.InvariantCulture);
+}
+
+<h2>@ViewData["Title"]</h2>
+<partial name="_StatusMessage" />
+
+@if (Model.ToReview.Count == 0 && Model.Approved.Count == 0)
+{
+    <p id="ZanoNothingHeld" class="text-secondary">
+        No payments are on hold. After a server restart, a hold that still applies is listed again within a few polls.
+    </p>
+}
+
+@if (Model.ToReview.Count > 0)
+{
+    <p>
+        These settled payments are missing from both the Zano daemon and the wallet. More than @Model.Limit went missing at
+        once, so none was changed. That is usually a faulty or wrong node, not a real loss.
+    </p>
+    <div class="alert alert-warning">
+        Check first that the daemon and the wallet are synchronized and on the same chain. Accept the loss only if these
+        transactions are really gone, for example after a chain reorganization.
+    </div>
+    <form method="post" asp-controller="UIZanoServer" asp-action="ApproveHeldPayments">
+        <div class="table-responsive">
+            <table class="table" id="ZanoHeldPayments">
+                <thead>
+                    <tr>
+                        <th>Invoice</th>
+                        <th>Invoice status</th>
+                        <th>Amount</th>
+                        <th>Transaction</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var payment in Model.ToReview)
+                    {
+                        <tr>
+                            <td>
+                                <a asp-controller="UIInvoice" asp-action="Invoice" asp-route-invoiceId="@payment.InvoiceId">@payment.InvoiceId</a>
+                                <input type="hidden" name="paymentKeys" value="@payment.Key" />
+                            </td>
+                            <td>@payment.InvoiceStatus</td>
+                            <td>@Text(payment.Amount) @payment.Currency</td>
+                            <td class="text-break"><code>@payment.TransactionId</code></td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+        @if (Model.ToReviewTotal > Model.ToReview.Count)
+        {
+            <p>Showing @Model.ToReview.Count of @Model.ToReviewTotal. The rest is listed after these are accepted.</p>
+        }
+        <p>
+            Accepting marks exactly the payments listed here as Unaccounted, and only if they are still missing when they are
+            checked again on the next poll. Their invoices keep their status, and each store is notified. An approval works
+            once, expires after one hour, and does not cover payments that go missing later.
+        </p>
+        <button type="submit" class="btn btn-danger" id="ZanoAcceptLoss">
+            Accept the loss of @(Model.ToReview.Count == 1 ? "1 payment" : $"{Model.ToReview.Count} payments")
+        </button>
+    </form>
+}
+
+@if (Model.Approved.Count > 0)
+{
+    <h3 class="mt-4">Accepted, waiting for the next check</h3>
+    <ul id="ZanoApprovedPayments">
+        @foreach (var payment in Model.Approved)
+        {
+            <li>@payment.InvoiceId: @Text(payment.Amount) @payment.Currency, <code class="text-break">@payment.TransactionId</code></li>
+        }
+    </ul>
+}

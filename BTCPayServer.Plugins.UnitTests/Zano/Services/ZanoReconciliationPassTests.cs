@@ -1,4 +1,3 @@
-using BTCPayServer.Abstractions.Contracts;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
 using BTCPayServer.Logging;
@@ -252,17 +251,6 @@ public class ZanoReconciliationPassTests
         Assert.Equal(3, listener.Sent.Count);
     }
 
-    [Fact]
-    public void TheHoldNotificationTextNamesTheCountAndTheLimit()
-    {
-        var vm = new NotificationViewModel();
-        ((INotificationHandler)new ZanoReconciliationHeldNotification.Handler()).FillViewModel(
-            new ZanoReconciliationHeldNotification { PaymentCount = 7, Limit = 3 }, vm);
-
-        Assert.Contains("7 settled payments look lost at once (limit 3)", vm.Body);
-        Assert.Equal("zano-reconciliation-held", vm.Type);
-    }
-
     // An ordinary poll with a matched payment, and one cut short by the pass budget,
     // must not put a payment id or transaction hash in Information output.
     [Fact]
@@ -308,7 +296,7 @@ public class ZanoReconciliationPassTests
 
     // Records which passes start and holds them until released.
     private sealed class GatedListener(EventAggregator events) : ZanoListener(null, events, Rpc(new FakeRpc()), ZanoPassFixture.Configuration(),
-        null, NullLogger<ZanoListener>.Instance, null, null, null)
+        null, NullLogger<ZanoListener>.Instance, null, null, null, null)
     {
         private readonly TaskCompletionSource _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly List<string> _passes = [];

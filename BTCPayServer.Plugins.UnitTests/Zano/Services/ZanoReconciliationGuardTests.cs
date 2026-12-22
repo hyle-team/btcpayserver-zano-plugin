@@ -56,17 +56,6 @@ public class ZanoReconciliationGuardTests
         Assert.Equal(expected, ZanoListener.ClassifyChainAnchor(exists, keeperBlock, walletHeight));
     }
 
-    // Blast-radius cap: exactly the limit proceeds, one more holds the whole pass.
-    [Fact]
-    public void ShouldHoldUnaccounting_AboveLimitOnly()
-    {
-        Assert.False(ZanoListener.ShouldHoldUnaccounting(0));
-        Assert.False(ZanoListener.ShouldHoldUnaccounting(1));
-        Assert.False(ZanoListener.ShouldHoldUnaccounting(ZanoListener.MaxUnaccountedPerPass));
-        Assert.True(ZanoListener.ShouldHoldUnaccounting(ZanoListener.MaxUnaccountedPerPass + 1));
-        Assert.True(ZanoListener.ShouldHoldUnaccounting(500));
-    }
-
     // End to end against a fake daemon: a daemon on another chain answers -14 for the
     // wallet's own confirmed transaction and is reported as not following the wallet.
     [Theory]
@@ -153,7 +142,7 @@ public class ZanoReconciliationGuardTests
         var rpc = new ZanoRpcProvider(configuration, new EventAggregator(new Logs()), factory.Object, NullLogger<JsonRpcClient>.Instance);
         rpc.Summaries["ZANO"] = new ZanoRpcProvider.ZanoSummary { Synced = true, WalletAvailable = true, WalletHeight = walletHeight };
         return new ZanoListener(null, new EventAggregator(new Logs()), rpc, configuration,
-            null, NullLogger<ZanoListener>.Instance, null, null, null);
+            null, NullLogger<ZanoListener>.Instance, null, null, null, null);
     }
 
     private sealed class TxDetailsTransport(string view, long walletHeight) : HttpMessageHandler

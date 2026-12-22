@@ -37,6 +37,7 @@ namespace BTCPayServer.Plugins.Zano.Services
         private readonly PaymentMethodHandlerDictionary _handlers;
         private readonly PaymentService _paymentService;
         private readonly NotificationSender _notificationSender;
+        private readonly ZanoUnaccountingHold _hold;
         private readonly ZanoChainEvidence _chainEvidence = new();
 
         // Keep the wallet scan boundary explicit for any future callers. The current
@@ -58,7 +59,8 @@ namespace BTCPayServer.Plugins.Zano.Services
             ILogger<ZanoListener> logger,
             PaymentMethodHandlerDictionary handlers,
             PaymentService paymentService,
-            NotificationSender notificationSender) : base(eventAggregator, logger)
+            NotificationSender notificationSender,
+            ZanoUnaccountingHold hold) : base(eventAggregator, logger)
         {
             _invoiceRepository = invoiceRepository;
             _eventAggregator = eventAggregator;
@@ -69,6 +71,7 @@ namespace BTCPayServer.Plugins.Zano.Services
             _handlers = handlers;
             _paymentService = paymentService;
             _notificationSender = notificationSender;
+            _hold = hold;
 
             var groups = zanoConfiguration.GroupByWallet();
             var byCrypto = new Dictionary<string, ZanoWalletGroup>(StringComparer.OrdinalIgnoreCase);
@@ -659,8 +662,10 @@ namespace BTCPayServer.Plugins.Zano.Services
                 }
 
                 var dropKey = DropDetectionKey(existingDetails.TransactionId, existingDetails.PaymentId, existingDetails.AssetId);
+                var holdKey = ZanoHeldPayment.KeyOf(ctx.CryptoCode, existing.Id);
                 if (matchedByCrypto.TryGetValue(ctx.CryptoCode, out var matched) && matched.Contains(dropKey))
                 {
+                    _hold.Seen(walletKey, holdKey);
                     continue;
                 }
 
@@ -748,6 +753,7 @@ namespace BTCPayServer.Plugins.Zano.Services
 
                 if (probe.Exists is true)
                 {
+                    _hold.Seen(walletKey, holdKey);
                     if (existingDetails.MissingPollCount != 0)
                     {
                         existingDetails.MissingPollCount = 0;
@@ -778,6 +784,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                 }
                 if (walletHasTx is true)
                 {
+                    _hold.Seen(walletKey, holdKey);
                     _logger.LogWarning(
                         "Zano reconciliation: daemon reports tx {Tx} not found but the wallet still lists it for pid={Pid} — endpoints diverge; leaving payment untouched (invoice={InvoiceId})",
                         existingDetails.TransactionId, existingDetails.PaymentId, invoice.Id);
@@ -797,7 +804,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                 if (ShouldUnaccountMissingPayment(existing.Status, existingDetails.MissingPollCount))
                 {
                     // Applied after the loop, once the pass knows how many payments it
-                    // would invalidate (see ShouldHoldUnaccounting).
+                    // would invalidate (see ZanoUnaccountingHold.Decide).
                     pendingUnaccounts.Add((ctx, invoice, existing, existingDetails));
                     continue;
                 }
@@ -806,26 +813,43 @@ namespace BTCPayServer.Plugins.Zano.Services
                 updated.Add((existing, invoice));
             }
 
-            if (ShouldHoldUnaccounting(pendingUnaccounts.Count))
+            // Circuit breaker: when more settled payments look lost than an ordinary reorg
+            // explains, change none of them except those a server admin has approved by
+            // name (see ZanoUnaccountingHold). The stored miss count of the rest stays one
+            // short of the threshold, so every later pass decides again and the hold lasts
+            // as long as the condition does. An approval never skips a check: only payments
+            // this pass itself found missing on the daemon and in the wallet get here.
+            var unaccounted = new List<string>();
+            if (pendingUnaccounts.Count > 0)
             {
-                // Circuit breaker: one pass would invalidate more settled payments than
-                // an ordinary reorg explains. Change none of them. Their stored miss
-                // count stays one short of the threshold, so the next pass decides
-                // again and the hold lasts exactly as long as the condition does.
-                if (ShouldLogCritical($"unaccount-hold:{walletKey}", now))
+                var decision = _hold.Decide(walletKey,
+                    pendingUnaccounts.Select(p => new ZanoHeldPayment(p.Ctx.CryptoCode, p.Payment.Id, p.Invoice.Id,
+                        p.Invoice.Status.ToString(), p.Details.TransactionId, p.Payment.Value, p.Payment.Currency)).ToList(),
+                    MaxUnaccountedPerPass, now);
+                if (decision.ApprovedBy.Count > 0)
                 {
-                    _logger.LogCritical(
-                        "Zano reconciliation: {Count} settled payments would be marked Unaccounted in one pass (limit {Limit}); none were changed. Check that BTCPAY_ZANO_DAEMON_URI and BTCPAY_ZANO_WALLET_DAEMON_URI point at healthy nodes on the same chain before trusting a loss this large.",
-                        pendingUnaccounts.Count, MaxUnaccountedPerPass);
+                    // What stays on hold beside approved payments is news to the operator.
+                    _holdNotifiedAt.TryRemove(walletKey, out _);
                 }
-                stats.Held += pendingUnaccounts.Count;
-                await NotifyUnaccountingHeldAsync(walletKey, pendingUnaccounts.Count, now);
-            }
-            else
-            {
-                stats.Unaccounted += pendingUnaccounts.Count;
+                if (decision.HeldNow > 0)
+                {
+                    if (ShouldLogCritical($"unaccount-hold:{walletKey}", now))
+                    {
+                        _logger.LogCritical(
+                            "Zano reconciliation: {Count} settled payments look lost and are on hold, because more than {Limit} were lost at once; they were not changed. Check that BTCPAY_ZANO_DAEMON_URI and BTCPAY_ZANO_WALLET_DAEMON_URI point at healthy nodes on the same chain before trusting a loss this large. If it is real, a server admin can review and accept it at {Path}",
+                            decision.HeldTotal, MaxUnaccountedPerPass, ZanoUnaccountingHold.ReviewPath);
+                    }
+                    stats.Held += decision.HeldNow;
+                    await NotifyUnaccountingHeldAsync(walletKey, decision.HeldTotal, now);
+                }
+
                 foreach (var (pendingCtx, pendingInvoice, payment, details) in pendingUnaccounts)
                 {
+                    var holdKey = ZanoHeldPayment.KeyOf(pendingCtx.CryptoCode, payment.Id);
+                    if (!decision.Apply.Contains(holdKey))
+                    {
+                        continue;
+                    }
                     payment.Status = PaymentStatus.Unaccounted;
                     details.UnaccountedAt = now.ToUnixTimeSeconds();
                     details.LossEpisode++;
@@ -833,12 +857,16 @@ namespace BTCPayServer.Plugins.Zano.Services
                     // the last known chain position for the merchant's review.
                     QueueAlertLogged(pendingInvoice, details, ZanoPaymentReconciliationNotification.Kind.PaymentLost, payment.Status, now);
                     _logger.LogCritical(
-                        "Zano reconciliation: settled payment lost its transaction (absent from daemon chain+pool and from wallet after {Threshold} checks); payment marked Unaccounted but invoice {InvoiceId} REMAINS {InvoiceStatus} — reconciliation never changes an invoice. Merchant alert queued (episode L{Episode}). pid={Pid} tx={Tx}",
-                        DropDetectionThreshold, pendingInvoice.Id, pendingInvoice.Status, details.LossEpisode, details.PaymentId, details.TransactionId);
+                        "Zano reconciliation: settled payment lost its transaction (absent from daemon chain+pool and from wallet after {Threshold} checks); payment marked Unaccounted ({Reason}) but invoice {InvoiceId} REMAINS {InvoiceStatus} — reconciliation never changes an invoice. Merchant alert queued (episode L{Episode}). pid={Pid} tx={Tx}",
+                        DropDetectionThreshold,
+                        decision.ApprovedBy.TryGetValue(holdKey, out var approvedBy) ? $"loss approved by {approvedBy}" : "within the limit per pass",
+                        pendingInvoice.Id, pendingInvoice.Status, details.LossEpisode, details.PaymentId, details.TransactionId);
                     RefreshReconciliationActive(details, payment.Status, payment.ReceivedTime, now);
                     payment.Details = JToken.FromObject(details, pendingCtx.Handler.Serializer);
                     updated.Add((payment, pendingInvoice));
+                    unaccounted.Add(holdKey);
                 }
+                stats.Unaccounted += unaccounted.Count;
             }
 
             // Resume point: the row AFTER the last one attempted (attempted = a probe was
@@ -851,6 +879,8 @@ namespace BTCPayServer.Plugins.Zano.Services
             if (updated.Count > 0)
             {
                 await UpdatePaymentsAsync(updated.Select(t => t.Payment).ToList());
+                // Only now: an approval is not used up by a write that failed.
+                _hold.Applied(walletKey, unaccounted, now);
                 foreach (var group in updated.GroupBy(e => e.Invoice))
                 {
                     _eventAggregator.Publish(new InvoiceNeedUpdateEvent(group.Key.Id));
@@ -1575,10 +1605,9 @@ namespace BTCPayServer.Plugins.Zano.Services
         }
 
         // Most settled payments one pass may mark Unaccounted. Above it the pass
-        // changes none of them and logs a critical error instead (blast-radius cap).
+        // changes none of them and logs a critical error instead (blast-radius cap). An
+        // approval names single payments and never raises this number.
         internal const int MaxUnaccountedPerPass = 3;
-
-        public static bool ShouldHoldUnaccounting(int pendingCount) => pendingCount > MaxUnaccountedPerPass;
 
         // A hold lasts as long as its cause, and the notification stays in the operator's
         // list until it is read, so it is repeated far less often than the critical log.

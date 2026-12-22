@@ -83,7 +83,7 @@ public class ZanoWalletHistoryTests
         HttpClient client, CancellationToken cancellationToken = default)
     {
         var listener = new ZanoListener(null, new EventAggregator(new Logs()), null, new ZanoConfiguration(),
-            null, NullLogger<ZanoListener>.Instance, null, null, null);
+            null, NullLogger<ZanoListener>.Instance, null, null, null, null);
         return listener.FetchWalletTransfersAsync(new JsonRpcClient(new Uri("http://wallet.invalid"), client),
             "ZANO", cancellationToken);
     }

@@ -131,13 +131,13 @@ internal static class ZanoPassFixture
 
     // Runs real passes; invoices, payment writes and notifications stay in memory. scanned
     // is what core and the reconciliation selection return, Database what a lookup finds.
-    public sealed class PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener> logger, ZanoSpecificBtcPayNetwork network, ZanoRpcProvider provider)
+    public sealed class PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener> logger, ZanoUnaccountingHold hold, ZanoSpecificBtcPayNetwork network, ZanoRpcProvider provider)
         : ZanoListener(null, new EventAggregator(new Logs()), provider, Configuration(),
             new BTCPayNetworkProvider([network], new NBXplorerNetworkProvider(ChainName.Regtest), new Logs()), logger,
-            new PaymentMethodHandlerDictionary([new ZanoPaymentMethodHandler(network, provider, null)]), null, null)
+            new PaymentMethodHandlerDictionary([new ZanoPaymentMethodHandler(network, provider, null)]), null, null, hold)
     {
-        public PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener>? logger = null)
-            : this(rpc, scanned, logger ?? new CapturingLogger(),
+        public PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener>? logger = null, ZanoUnaccountingHold? hold = null)
+            : this(rpc, scanned, logger ?? new CapturingLogger(), hold ?? new ZanoUnaccountingHold(),
                 new ZanoSpecificBtcPayNetwork { CryptoCode = "ZANO", Divisibility = 12, AssetId = ZanoAssets.NativeAssetId, IsNative = true }, Rpc(rpc))
         {
         }

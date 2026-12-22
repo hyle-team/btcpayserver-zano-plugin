@@ -1,17 +1,31 @@
 using BTCPayServer.Abstractions.Contracts;
+using BTCPayServer.Configuration;
+using BTCPayServer.Plugins.Zano.Controllers;
 using BTCPayServer.Services.Notifications;
+
+using Microsoft.AspNetCore.Routing;
 
 namespace BTCPayServer.Plugins.Zano.Services
 {
-    // Operator-facing signal that a pass hit ZanoListener.MaxUnaccountedPerPass and
-    // changed nothing. Sent to server admins, not to stores: the hold spans every store
-    // on the wallet, and only the operator can fix the daemon or wallet endpoint.
+    // Operator-facing signal that a pass hit ZanoListener.MaxUnaccountedPerPass and held
+    // payments. Sent to server admins, not to stores: the hold spans every store on the
+    // wallet, and only the operator can fix the daemon or wallet endpoint or accept the
+    // loss. The link leads to the page that does the latter.
     public class ZanoReconciliationHeldNotification : BaseNotification
     {
         private const string TYPE = "zano-reconciliation-held";
 
         internal class Handler : NotificationHandler<ZanoReconciliationHeldNotification>
         {
+            private readonly LinkGenerator _linkGenerator;
+            private readonly BTCPayServerOptions _options;
+
+            public Handler(LinkGenerator linkGenerator, BTCPayServerOptions options)
+            {
+                _linkGenerator = linkGenerator;
+                _options = options;
+            }
+
             public override string NotificationType => TYPE;
 
             public override (string identifier, string name)[] Meta
@@ -22,8 +36,11 @@ namespace BTCPayServer.Plugins.Zano.Services
                 vm.Identifier = n.Identifier;
                 vm.Type = n.NotificationType;
                 vm.Body =
-                    $"Zano reconciliation is on hold: {n.PaymentCount} settled payments look lost at once (limit {n.Limit}), " +
-                    "so none were changed. Check that the Zano daemon and wallet are healthy and on the same chain.";
+                    $"Zano reconciliation is on hold: {n.PaymentCount} settled {(n.PaymentCount == 1 ? "payment looks" : "payments look")} lost. " +
+                    $"More than {n.Limit} were lost at once, so nothing was changed. Check that the Zano daemon and wallet are healthy and on the same chain. " +
+                    "If the loss is real, review and accept it.";
+                vm.ActionLink = _linkGenerator.GetPathByAction(
+                    nameof(UIZanoServerController.HeldPayments), "UIZanoServer", null, _options.RootPath);
             }
         }
 
