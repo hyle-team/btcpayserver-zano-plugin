@@ -37,7 +37,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                 vm.Type = n.NotificationType;
                 vm.Body =
                     $"Zano reconciliation is on hold: {n.PaymentCount} settled {(n.PaymentCount == 1 ? "payment looks" : "payments look")} lost. " +
-                    $"More than {n.Limit} were lost at once, so nothing was changed. Check that the Zano daemon and wallet are healthy and on the same chain. " +
+                    $"{(n.PaymentCount == 1 ? "It was" : "They were")} not changed, because more than {n.Limit} were lost at once. Check that the Zano daemon and wallet are healthy and on the same chain. " +
                     "If the loss is real, review and accept it.";
                 vm.ActionLink = _linkGenerator.GetPathByAction(
                     nameof(UIZanoServerController.HeldPayments), "UIZanoServer", null, _options.RootPath);

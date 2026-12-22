@@ -298,8 +298,8 @@ public class ZanoUnaccountingHoldTests
     }
 
     [Theory]
-    [InlineData(7, "7 settled payments look lost. More than 3 were lost at once")]
-    [InlineData(1, "1 settled payment looks lost. More than 3 were lost at once")]
+    [InlineData(7, "7 settled payments look lost. They were not changed, because more than 3 were lost at once.")]
+    [InlineData(1, "1 settled payment looks lost. It was not changed, because more than 3 were lost at once.")]
     public void TheNotificationNamesTheCountAndLeadsToThePage(int count, string expected)
     {
         var links = new Mock<LinkGenerator>();
