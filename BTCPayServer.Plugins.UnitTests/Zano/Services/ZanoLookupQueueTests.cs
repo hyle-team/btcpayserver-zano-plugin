@@ -91,6 +91,23 @@ public class ZanoLookupQueueTests
         Assert.DoesNotContain(answers.Zip(answers.Skip(1)), passes => passes is (0, 0));
     }
 
+    // And the other way round: the one that never ends is settled, and too few others wait to
+    // make it due within a pass.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void ASettledLookupThatNeverEndsDoesNotKeepTheOtherSettledOnesWaiting(int kind)
+    {
+        var other = new ZanoLookup("other", (ZanoLookupKind)kind);
+        var settled = Lookups(10).Where(l => l.Kind == ZanoLookupKind.Settled).ToArray();
+        var queue = new ZanoLookupQueue();
+
+        var answered = Enumerable.Range(0, 100).SelectMany(_ => Pass(queue, [other, .. settled], 5, settled[0])).ToLookup(l => l);
+
+        Assert.All(settled[1..].Append(other), l => Assert.True(answered[l].Count() >= 5, $"{l.Key}: {answered[l].Count()}"));
+    }
+
     // Payments that left the wallet's history are forgotten once there are many. The others
     // must not lose their place by that.
     [Fact]

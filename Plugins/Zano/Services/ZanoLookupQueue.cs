@@ -29,12 +29,14 @@ namespace BTCPayServer.Plugins.Zano.Services
     //   2. the lookup the last pass ran out of time for
     //   3. the other payments that are not settled: new, late, unsettled
     //   4. settled payments
-    // Nothing waits forever, however slow the daemon is:
+    // No payment keeps the others from their turn, however slow the daemon is:
     //   - Within a kind, the payment whose last turn is longest ago goes first.
     //   - When the time runs out in step 3, the next pass goes on with the kind after that one.
     //   - While others wait, every fourth lookup still goes to a settled payment.
     //   - A lookup gives up its place only for an answer or after a whole pass. When it is cut
     //     short in step 2 as well, it starts the next pass.
+    // Only new payments that keep coming and take up all the time can hold up the late and
+    // unsettled ones.
     //
     // One per wallet, used from one pass at a time (the pass holds the wallet's scan lock). In
     // memory only: it decides the order of work, never a payment's state.
