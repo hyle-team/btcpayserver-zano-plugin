@@ -48,8 +48,8 @@ namespace BTCPayServer.Plugins.Zano.Services
                 vm.Body = n.EventKind switch
                 {
                     Kind.PaymentLost =>
-                        $"Zano payment on SETTLED invoice {n.InvoiceId} disappeared from the chain and mempool " +
-                        $"(tx {Short(n.TransactionId)}). The invoice stays settled; review before fulfilling.",
+                        $"Zano payment on {InvoiceState(n).ToUpperInvariant()} invoice {n.InvoiceId} disappeared from the chain and mempool " +
+                        $"(tx {Short(n.TransactionId)}). The invoice stays {InvoiceState(n).ToLowerInvariant()}; review before fulfilling.",
                     Kind.ConfirmationsRegressed =>
                         $"Zano payment on SETTLED invoice {n.InvoiceId} fell below its confirmation policy " +
                         $"(tx {Short(n.TransactionId)}, {n.Confirmations} conf) — likely a chain reorganization. Review before fulfilling.",
@@ -66,6 +66,10 @@ namespace BTCPayServer.Plugins.Zano.Services
                     new { invoiceId = n.InvoiceId }, _options.RootPath);
             }
 
+            // Rows stored before InvoiceStatus existed were all about settled invoices.
+            private static string InvoiceState(ZanoPaymentReconciliationNotification n)
+                => string.IsNullOrEmpty(n.InvoiceStatus) ? "Settled" : n.InvoiceStatus;
+
             private static string Short(string tx)
                 => string.IsNullOrEmpty(tx) || tx.Length <= 12 ? tx : tx[..8] + "…" + tx[^4..];
         }
@@ -76,6 +80,7 @@ namespace BTCPayServer.Plugins.Zano.Services
         public long Confirmations { get; set; }
         public long BlockHeight { get; set; }
         public string RestoredStatus { get; set; }
+        public string InvoiceStatus { get; set; }
         public Kind EventKind { get; set; }
 
         // Distinguishes EPISODES of the same kind for the same payment (e.g. lost,

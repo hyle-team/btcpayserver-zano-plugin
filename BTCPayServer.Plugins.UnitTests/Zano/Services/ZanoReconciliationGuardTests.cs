@@ -106,7 +106,7 @@ public class ZanoReconciliationGuardTests
         var transfers = new List<ZanoTransfer> { Tx('c', 985), Tx('e', 999) };
 
         var result = await listener.CheckDaemonFollowsWalletChainAsync("wallet", "ZANO", transfers,
-            TestContext.Current.CancellationToken, TestContext.Current.CancellationToken);
+            new ZanoReconciliationStats(), TestContext.Current.CancellationToken, TestContext.Current.CancellationToken);
 
         Assert.Equal(expected, result);
         Assert.Equal(1, daemon.Calls);
@@ -120,7 +120,7 @@ public class ZanoReconciliationGuardTests
         var listener = CreateListener(http, walletHeight: 1000);
 
         var result = await listener.CheckDaemonFollowsWalletChainAsync("wallet", "ZANO", new List<ZanoTransfer> { Tx('a', 0) },
-            TestContext.Current.CancellationToken, TestContext.Current.CancellationToken);
+            new ZanoReconciliationStats(), TestContext.Current.CancellationToken, TestContext.Current.CancellationToken);
 
         Assert.Null(result);
         Assert.Equal(0, daemon.Calls);
