@@ -141,7 +141,7 @@ Dependency submission is optional. Enable the repository's dependency graph, the
 
 - **Address generation**: Integrated addresses with random 8-byte payment IDs (unique per invoice)
 - **Payment detection**: Polls `get_recent_txs_and_info2` every 15 seconds; targeted RPC lookups support reconciliation
-- **History window**: Each poll reads up to 2,000 recent wallet transactions. Recorded payments also receive targeted confirmation checks. After long downtime or heavy wallet activity, older payments that were never detected require manual review. Invoices already marked Invalid are not automatically recovered. Use a dedicated receiving wallet.
+- **History window**: Each poll reads up to 2,000 recent wallet transactions. Recorded payments also receive targeted confirmation checks. After long downtime or heavy wallet activity, older payments that were never detected require manual review. A payment that reaches an Expired or Invalid invoice before its monitoring deadline is recorded; an Invalid invoice stays Invalid. Use a dedicated receiving wallet.
 - **Reconciliation summary**: Once per hour and wallet, the server log has a `Zano reconciliation summary` line with counts of passes, lookups, inconclusive lookups and payments marked Unaccounted. It is a warning when no lookup in that hour proved anything. Counts per pass are logged at Debug. If one pass would mark more than 3 settled payments Unaccounted, it changes none of them and server admins get a BTCPay notification
 - **Fee**: The sender wallet pays the network fee separately; the plugin adds no payment-method fee
 - **Divisibility**: 12 decimal places

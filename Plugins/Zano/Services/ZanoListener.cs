@@ -1106,7 +1106,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                         new InvoiceQuery { InvoiceId = extraIds, IncludeArchived = true }, cancellationToken))
                     // A cached late-payment id can pass its monitoring deadline between
                     // refreshes; decide on the loaded invoice.
-                    .Where(invoice => invoice.Status != InvoiceStatus.Expired
+                    .Where(invoice => !IsClosedUnsettled(invoice.Status)
                                       || AcceptsLatePayment(invoice.Status, invoice.MonitoringExpiration, now))
                     .ToArray();
             }
@@ -1117,7 +1117,7 @@ namespace BTCPayServer.Plugins.Zano.Services
             catch (Exception ex)
             {
                 _logger.LogError(ex,
-                    "Zano reconciliation: loading settled or expired invoices failed; continuing with monitored invoices only for {PaymentMethod}",
+                    "Zano reconciliation: loading settled, expired or invalid invoices failed; continuing with monitored invoices only for {PaymentMethod}",
                     paymentMethod);
                 return monitored;
             }
@@ -1283,6 +1283,12 @@ namespace BTCPayServer.Plugins.Zano.Services
         // New/Processing invoices (or pending payments), so expired invoices whose
         // monitoring window is still open are selected here. Bounded by Created (indexed)
         // and refreshed at most once per ReconciliationSelectionTtl.
+        //
+        // Invalid invoices are selected too. Inside the window Invalid means the merchant
+        // marked the invoice by hand (InvoiceWatcher only sets it after the deadline).
+        // Core's Bitcoin listener finds the invoice by address whatever its status and
+        // stores the payment. The invoice stays Invalid, but the merchant can see that
+        // money arrived.
         private static readonly TimeSpan LatePaymentLookback = TimeSpan.FromDays(30);
         private readonly ConcurrentDictionary<string, (DateTimeOffset At, string[] InvoiceIds)> _latePaymentSelection = new(StringComparer.OrdinalIgnoreCase);
 
@@ -1299,6 +1305,7 @@ namespace BTCPayServer.Plugins.Zano.Services
         {
             string paymentMethod = paymentMethodId.ToString();
             string expired = InvoiceStatus.Expired.ToString();
+            string invalid = InvoiceStatus.Invalid.ToString();
             var createdCutoff = now.Subtract(LatePaymentLookback);
             try
             {
@@ -1307,7 +1314,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                     .SqlQuery<LatePaymentCandidate>($"""
                         SELECT i."Id" AS "InvoiceId", i."Blob2"->>'monitoringExpiration' AS "MonitoringExpiration"
                         FROM "Invoices" i
-                        WHERE i."Status" = {expired}
+                        WHERE i."Status" IN ({expired}, {invalid})
                           AND i."Created" >= {createdCutoff}
                           AND i."Blob2"->'prompts'->{paymentMethod} IS NOT NULL
                         """)
@@ -1326,14 +1333,17 @@ namespace BTCPayServer.Plugins.Zano.Services
                 // Same degrade path as the settled-reconciliation query: never stop
                 // payment detection for open invoices because this side-query failed.
                 _logger.LogError(ex,
-                    "Zano late-payment query failed; expired invoices are not scanned for {PaymentMethod}",
+                    "Zano late-payment query failed; expired and invalid invoices are not scanned for {PaymentMethod}",
                     paymentMethod);
                 return Array.Empty<string>();
             }
         }
 
         public static bool AcceptsLatePayment(InvoiceStatus status, DateTimeOffset monitoringExpiration, DateTimeOffset now)
-            => status == InvoiceStatus.Expired && monitoringExpiration > now;
+            => IsClosedUnsettled(status) && monitoringExpiration > now;
+
+        private static bool IsClosedUnsettled(InvoiceStatus status)
+            => status is InvoiceStatus.Expired or InvoiceStatus.Invalid;
 
         // Pre-filter on the stored blob value (Unix seconds). A value that does not
         // parse is kept: the loaded invoice decides (AcceptsLatePayment).
@@ -1830,12 +1840,12 @@ namespace BTCPayServer.Plugins.Zano.Services
                         "Zano: recording late transfer {Tx} ({Amount} atomic) to settled invoice {InvoiceId}",
                         txId, totalAmount, invoice.Id);
                 }
-                else if (invoice.Status == InvoiceStatus.Expired)
+                else if (IsClosedUnsettled(invoice.Status))
                 {
-                    // BTCPay keeps the invoice Expired and flags it Paid late.
+                    // BTCPay flags an Expired invoice Paid late and leaves an Invalid one as it is.
                     _logger.LogInformation(
-                        "Zano: recording transfer {Tx} ({Amount} atomic) to expired invoice {InvoiceId} inside its monitoring window",
-                        txId, totalAmount, invoice.Id);
+                        "Zano: recording transfer {Tx} ({Amount} atomic) to {InvoiceStatus} invoice {InvoiceId} inside its monitoring window",
+                        txId, totalAmount, invoice.Status, invoice.Id);
                 }
                 var payment = await _paymentService.AddPayment(paymentData, [txId]);
                 if (payment != null)
@@ -1857,12 +1867,12 @@ namespace BTCPayServer.Plugins.Zano.Services
                 details.PendingAlerts = oldDetails?.PendingAlerts;
                 details.MissingPollCount = 0;
 
-                if (invoice.Status == InvoiceStatus.Expired
+                if (IsClosedUnsettled(invoice.Status)
                     && alreadyExistingPayment.Status == PaymentStatus.Settled
                     && status == PaymentStatus.Settled
                     && (oldDetails?.MissingPollCount ?? 0) == 0)
                 {
-                    // A settled late payment on an expired invoice: nothing changes until
+                    // A settled payment on an expired or invalid invoice: nothing changes until
                     // its monitoring window closes, so do not rewrite it every poll.
                     return;
                 }

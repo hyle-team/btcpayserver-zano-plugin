@@ -302,10 +302,12 @@ public class ZanoReconciliationPassTests
             (e.Message.Contains(AnchorTx, StringComparison.Ordinal) || e.Message.Contains(Tx(1), StringComparison.Ordinal) || e.Message.Contains(Pid(1), StringComparison.Ordinal)));
     }
 
-    // A payment on an expired invoice advances once, then is left alone.
+    // A payment on an expired or invalid invoice advances once, then is left alone.
     [Theory]
     [InlineData(InvoiceStatus.Expired, PaymentStatus.Processing, 1)]
+    [InlineData(InvoiceStatus.Invalid, PaymentStatus.Processing, 1)]
     [InlineData(InvoiceStatus.Expired, PaymentStatus.Settled, 0)]
+    [InlineData(InvoiceStatus.Invalid, PaymentStatus.Settled, 0)]
     public async Task APaymentOnAClosedInvoiceIsWrittenOnlyWhenItChanges(InvoiceStatus status, PaymentStatus payment, int writes)
     {
         var invoice = Invoice(1, status, payment, missingPolls: 0);

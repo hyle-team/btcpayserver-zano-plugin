@@ -22,15 +22,17 @@ public class ZanoReconciliationGuardTests
 {
     private static readonly DateTimeOffset Now = DateTimeOffset.FromUnixTimeSeconds(1_800_000_000);
 
-    // Late payments: an expired invoice is scanned only while its monitoring window is open.
+    // Late payments: an expired or invalid invoice is scanned only while its monitoring window is open.
     [Theory]
     [InlineData(InvoiceStatus.Expired, 60, true)]
     [InlineData(InvoiceStatus.Expired, -1, false)]
     [InlineData(InvoiceStatus.Expired, 0, false)]
     [InlineData(InvoiceStatus.New, 60, false)]
     [InlineData(InvoiceStatus.Settled, 60, false)]
-    [InlineData(InvoiceStatus.Invalid, 60, false)]
-    public void AcceptsLatePayment_OnlyExpiredInsideMonitoringWindow(InvoiceStatus status, int monitoringSecondsLeft, bool expected)
+    [InlineData(InvoiceStatus.Processing, 60, false)]
+    [InlineData(InvoiceStatus.Invalid, 60, true)]
+    [InlineData(InvoiceStatus.Invalid, 0, false)]
+    public void AcceptsLatePayment_OnlyExpiredOrInvalidInsideMonitoringWindow(InvoiceStatus status, int monitoringSecondsLeft, bool expected)
     {
         Assert.Equal(expected, ZanoListener.AcceptsLatePayment(status, Now.AddSeconds(monitoringSecondsLeft), Now));
     }
