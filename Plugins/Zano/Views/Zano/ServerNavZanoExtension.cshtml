@@ -1,8 +1,0 @@
-@using BTCPayServer.Plugins.Zano.Configuration
-@inject ZanoConfiguration ZanoConfiguration
-@if (ZanoConfiguration.ZanoConfigurationItems.Any())
-{
-    <li>
-        <a id="menu-item-ZanoReconciliation" class="dropdown-item" asp-area="" asp-controller="UIZanoServer" asp-action="HeldPayments">Zano reconciliation</a>
-    </li>
-}

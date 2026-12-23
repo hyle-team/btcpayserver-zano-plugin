@@ -189,7 +189,7 @@ public class ZanoLookupOrderTests
     {
         string[] assets = ["ZANO", "ZANOA", "ZANOB", "ZANOC", "ZANOD"];
         var rpc = new FakeRpc { DaemonCallTime = TimeSpan.FromSeconds(2.5) };
-        var listener = new PassListener(rpc, [], null, null, assets[1..]);
+        var listener = new PassListener(rpc, [], null, assets[1..]);
         for (var n = 0; n < assets.Length; n++)
         {
             Pay(listener, 100 + n, InvoiceStatus.New, assets[n]);

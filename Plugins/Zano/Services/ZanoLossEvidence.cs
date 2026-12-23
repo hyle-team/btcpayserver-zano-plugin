@@ -10,7 +10,7 @@ namespace BTCPayServer.Plugins.Zano.Services
     // not get there together: a positive daemon answer is cached, and a slow daemon spreads
     // one round over several passes. Before the first of them is marked, each other settled
     // payment therefore needs an answer NEWER than the first miss of the one being marked.
-    // Missing payments show up that way and count toward the limit (see ZanoUnaccountingHold).
+    // Missing payments show up that way and count toward the limit (see ZanoListener.LossLimit).
     //
     // "Newer" is the order in which answers arrived, not wall-clock time. In memory only:
     // after a restart there are no cached answers either, and everything is asked again.

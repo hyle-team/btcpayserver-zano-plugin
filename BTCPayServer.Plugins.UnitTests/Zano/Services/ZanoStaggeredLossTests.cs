@@ -12,7 +12,7 @@ using static BTCPayServer.Plugins.UnitTests.Zano.Services.ZanoPassFixture;
 
 namespace BTCPayServer.Plugins.UnitTests.Zano.Services;
 
-// The limit on losses without approval when the payments do not reach the last check in the
+// The loss limit when the payments do not reach the last check in the
 // same pass: warm caches, losses spread over time, restarts, a slow or failing daemon.
 public class ZanoStaggeredLossTests
 {
@@ -26,24 +26,21 @@ public class ZanoStaggeredLossTests
     [InlineData(9)]
     public async Task PaymentsLostTogetherAreAllHeldWhateverTheirCaches(int count)
     {
-        var logger = new CapturingLogger();
-        var hold = new ZanoUnaccountingHold();
-        var (listener, invoices) = await WarmCachesAsync(count, logger, hold);
+        var (listener, invoices) = await WarmCachesAsync(count);
 
         Lose(listener, invoices);
         await listener.PollAsync(PassesUntilMarked * 3, () => AssertStatus(PaymentStatus.Settled, invoices));
 
-        Assert.Equal(count, hold.GetHeld(listener.UtcNow).Count);
         // The first notification already names all of them, not only the first to get there.
         Assert.Equal(count, Assert.IsType<ZanoReconciliationHeldNotification>(Assert.Single(listener.Sent).Notification).PaymentCount);
     }
 
-    // A real loss within the limit needs no admin, and no longer than its own cache and checks.
+    // A loss within the limit takes no longer than its own cache and checks.
     [Theory]
     [InlineData(1)]
     [InlineData(2)]
     [InlineData(3)]
-    public async Task ASmallLossIsMarkedWithoutApproval(int count)
+    public async Task ASmallLossIsMarked(int count)
     {
         var (listener, invoices) = await WarmCachesAsync(8);
 
@@ -102,13 +99,13 @@ public class ZanoStaggeredLossTests
     }
 
     [Fact]
-    public async Task ALossAfterTheWindowIsMarkedWithoutApproval()
+    public async Task ALossAfterTheWindowIsMarked()
     {
         var (listener, invoices) = await WarmCachesAsync(6);
         Lose(listener, invoices[..3]);
         await listener.PollAsync(PassesUntilMarked);
 
-        listener.ClockOffset += ZanoUnaccountingHold.LossWindow;
+        listener.ClockOffset += ZanoListener.LossWindow;
         Lose(listener, invoices[3..]);
         await listener.PollAsync(PassesUntilMarked);
 
@@ -144,7 +141,7 @@ public class ZanoStaggeredLossTests
         Lose(listener, invoices[..lost]);
         await listener.PollAsync(45);
 
-        AssertStatus(lost > ZanoListener.MaxUnapprovedLosses ? PaymentStatus.Settled : PaymentStatus.Unaccounted, invoices[..lost]);
+        AssertStatus(lost > ZanoListener.LossLimit ? PaymentStatus.Settled : PaymentStatus.Unaccounted, invoices[..lost]);
         AssertStatus(PaymentStatus.Settled, invoices[lost..]);
     }
 
@@ -166,7 +163,7 @@ public class ZanoStaggeredLossTests
     public async Task APaymentWithoutAnswersDoesNotBlockTheOthersForever()
     {
         var invoices = LostPayments(4);
-        SetMissCount(invoices[3], 0);
+        SetDetail(invoices[3], "missingPollCount", 0);
         var rpc = new FakeRpc();
         rpc.DaemonFailsOn.Add(Tx(4));
         var listener = new PassListener(rpc, invoices);
@@ -184,53 +181,13 @@ public class ZanoStaggeredLossTests
     public async Task ALossThatStaysWithinTheLimitInTheWorstCaseDoesNotWait()
     {
         var invoices = LostPayments(3);
-        SetMissCount(invoices[2], 0);
+        SetDetail(invoices[2], "missingPollCount", 0);
         var rpc = new FakeRpc();
         rpc.DaemonFailsOn.Add(Tx(3));
 
         await new PassListener(rpc, invoices).PollAsync(1);
 
         AssertStatus(PaymentStatus.Unaccounted, invoices[..2]);
-    }
-
-    // A few of a large loss come back: the others do not pass because fewer are left.
-    [Fact]
-    public async Task APartialReturnDoesNotReleaseTheOthers()
-    {
-        var invoices = LostPayments(4);
-        var listener = new PassListener(new FakeRpc(), invoices);
-        await listener.PollAsync(1);
-
-        listener.Endpoints.DaemonKnows.Add(Tx(1));
-        await listener.PollAsync(20);
-        AssertStatus(PaymentStatus.Settled, invoices);
-
-        // An hour later it is an ordinary loss of three.
-        listener.ClockOffset += ZanoUnaccountingHold.LossWindow;
-        await listener.PollAsync(1);
-        AssertStatus(PaymentStatus.Settled, invoices[0]);
-        AssertStatus(PaymentStatus.Unaccounted, invoices[1..]);
-    }
-
-    // The list shows payments that are missing but not due yet. Approving them early does
-    // not shorten their checks.
-    [Fact]
-    public async Task AnApprovalGivenBeforeTheLastCheckWaitsForIt()
-    {
-        var hold = new ZanoUnaccountingHold();
-        var invoices = LostPayments(4);
-        SetMissCount(invoices[3], 2);
-        var listener = new PassListener(new FakeRpc(), invoices, null, hold);
-        await listener.PollAsync(1);
-        var held = hold.GetHeld(listener.UtcNow);
-        Assert.Equal(4, held.Count);
-        hold.Approve(held.Select(h => h.Payment.Key), "admin", listener.UtcNow);
-
-        await listener.PollAsync(1);
-        AssertStatus(PaymentStatus.Unaccounted, invoices[..3]);
-        AssertStatus(PaymentStatus.Settled, invoices[3]);
-        await listener.PollAsync(1);
-        AssertStatus(PaymentStatus.Unaccounted, invoices[3]);
     }
 
     // Payments the pass could not load may be missing too.
@@ -282,13 +239,12 @@ public class ZanoStaggeredLossTests
         AssertStatus(PaymentStatus.Unaccounted, invoices);
     }
 
-    private static async Task<(PassListener Listener, InvoiceEntity[] Invoices)> WarmCachesAsync(
-        int count, CapturingLogger? logger = null, ZanoUnaccountingHold? hold = null)
+    private static async Task<(PassListener Listener, InvoiceEntity[] Invoices)> WarmCachesAsync(int count)
     {
         var invoices = Enumerable.Range(1, count).Select(n => Invoice(n, InvoiceStatus.Settled, PaymentStatus.Settled)).ToArray();
         var rpc = new FakeRpc();
         rpc.DaemonKnows.UnionWith(invoices.Select(TxOf));
-        var listener = new PassListener(rpc, invoices, logger, hold);
+        var listener = new PassListener(rpc, invoices);
         for (var n = 1; n <= count; n++)
         {
             listener.Scanned = invoices[..n];
@@ -304,11 +260,4 @@ public class ZanoStaggeredLossTests
 
     private static void Lose(PassListener listener, InvoiceEntity[] invoices)
         => listener.Endpoints.DaemonKnows.ExceptWith(invoices.Select(TxOf));
-
-    private static string TxOf(InvoiceEntity invoice) => invoice.Payment().Id.Split('#')[0];
-
-    private static void SetMissCount(InvoiceEntity invoice, int count) => invoice.Payment().Details["missingPollCount"] = count;
-
-    private static void AssertStatus(PaymentStatus expected, params InvoiceEntity[] invoices)
-        => Assert.All(invoices, i => Assert.Equal(expected, i.Payment().Status));
 }
