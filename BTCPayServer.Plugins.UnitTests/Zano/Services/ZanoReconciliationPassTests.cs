@@ -16,8 +16,7 @@ using static BTCPayServer.Plugins.UnitTests.Zano.Services.ZanoPassFixture;
 
 namespace BTCPayServer.Plugins.UnitTests.Zano.Services;
 
-// Poll coalescing, pass counters, the on-hold notification, and whole passes against a
-// fake wallet and daemon.
+// Poll coalescing, pass counters, and whole passes against a fake wallet and daemon.
 public class ZanoReconciliationPassTests
 {
     private static readonly DateTimeOffset Now = DateTimeOffset.FromUnixTimeSeconds(1_800_000_000);
@@ -173,27 +172,27 @@ public class ZanoReconciliationPassTests
         Assert.Equal(2, logger.Entries.Count(e => e.Level == LogLevel.Debug));
     }
 
-    // One pass that would mark more than the limit changes nothing and tells the operator.
+    // One pass that would mark more than the limit marks nothing and tells the operator.
     [Fact]
-    public async Task APassAboveTheLimitChangesNothingAndNotifiesOnce()
+    public async Task APassAboveTheLimitMarksNothingAndNotifiesOnce()
     {
         var logger = new CapturingLogger();
-        var invoices = LostPayments(ZanoListener.MaxUnapprovedLosses + 1);
-        var before = invoices.Select(i => i.GetPayments(false).Single().Details.ToString()).ToArray();
+        var invoices = LostPayments(ZanoListener.LossLimit + 1);
         var listener = new PassListener(new FakeRpc(), invoices, logger);
 
         await listener.RunAsync();
+        listener.Updated.Clear();
         await listener.RunAsync();
 
         Assert.All(invoices, i => Assert.Equal(PaymentStatus.Settled, i.GetPayments(false).Single().Status));
-        Assert.Equal(before, invoices.Select(i => i.GetPayments(false).Single().Details.ToString()));
+        // Later passes find them on hold and write nothing.
         Assert.Empty(listener.Updated);
         Assert.Single(logger.Entries, e => e.Level == LogLevel.Critical);
 
         var (scope, notification) = Assert.Single(listener.Sent);
         Assert.IsType<AdminScope>(scope);
         var held = Assert.IsType<ZanoReconciliationHeldNotification>(notification);
-        Assert.Equal((4, 3), (held.PaymentCount, held.Limit));
+        Assert.Equal(4, held.PaymentCount);
 
         // Anchor + four daemon lookups + four wallet lookups.
         Assert.Contains(logger.Entries, e => e.Level == LogLevel.Debug
@@ -204,7 +203,7 @@ public class ZanoReconciliationPassTests
     public async Task APassAtTheLimitProceeds()
     {
         var logger = new CapturingLogger();
-        var invoices = LostPayments(ZanoListener.MaxUnapprovedLosses);
+        var invoices = LostPayments(ZanoListener.LossLimit);
         var listener = new PassListener(new FakeRpc(), invoices, logger);
 
         await listener.RunAsync();
@@ -230,25 +229,6 @@ public class ZanoReconciliationPassTests
         Assert.Empty(listener.Sent);
         Assert.Contains(logger.Entries, e => e.Level == LogLevel.Warning
             && e.Message.Contains("lookups=5 inconclusive=5 notFound=0 unaccounted=0 held=0", StringComparison.Ordinal));
-    }
-
-    [Fact]
-    public async Task TheHoldNotificationIsRateLimitedAndRetriedAfterAFailure()
-    {
-        var listener = new PassListener(new FakeRpc(), [], new CapturingLogger()) { FailSends = 1 };
-
-        await listener.NotifyUnaccountingHeldAsync("w", 4, Now);
-        Assert.Empty(listener.Sent);
-        await listener.NotifyUnaccountingHeldAsync("w", 4, Now.AddSeconds(15));
-        Assert.Single(listener.Sent);
-
-        var sentAt = Now.AddSeconds(15);
-        await listener.NotifyUnaccountingHeldAsync("w", 9, sentAt + ZanoListener.HoldNotificationInterval - TimeSpan.FromSeconds(1));
-        Assert.Single(listener.Sent);
-        await listener.NotifyUnaccountingHeldAsync("w", 9, sentAt + ZanoListener.HoldNotificationInterval);
-        Assert.Equal(2, listener.Sent.Count);
-        await listener.NotifyUnaccountingHeldAsync("other wallet", 5, sentAt);
-        Assert.Equal(3, listener.Sent.Count);
     }
 
     // An ordinary poll with a matched payment, and one cut short by the pass budget,
@@ -296,7 +276,7 @@ public class ZanoReconciliationPassTests
 
     // Records which passes start and holds them until released.
     private sealed class GatedListener(EventAggregator events) : ZanoListener(null, events, Rpc(new FakeRpc()), ZanoPassFixture.Configuration(),
-        null, NullLogger<ZanoListener>.Instance, null, null, null, null)
+        null, NullLogger<ZanoListener>.Instance, null, null, null)
     {
         private readonly TaskCompletionSource _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly List<string> _passes = [];

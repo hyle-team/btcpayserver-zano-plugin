@@ -37,7 +37,6 @@ namespace BTCPayServer.Plugins.Zano.Services
         private readonly PaymentMethodHandlerDictionary _handlers;
         private readonly PaymentService _paymentService;
         private readonly NotificationSender _notificationSender;
-        private readonly ZanoUnaccountingHold _hold;
         private readonly ZanoChainEvidence _chainEvidence = new();
 
         // Keep the wallet scan boundary explicit for any future callers. The current
@@ -59,8 +58,7 @@ namespace BTCPayServer.Plugins.Zano.Services
             ILogger<ZanoListener> logger,
             PaymentMethodHandlerDictionary handlers,
             PaymentService paymentService,
-            NotificationSender notificationSender,
-            ZanoUnaccountingHold hold) : base(eventAggregator, logger)
+            NotificationSender notificationSender) : base(eventAggregator, logger)
         {
             _invoiceRepository = invoiceRepository;
             _eventAggregator = eventAggregator;
@@ -71,7 +69,6 @@ namespace BTCPayServer.Plugins.Zano.Services
             _handlers = handlers;
             _paymentService = paymentService;
             _notificationSender = notificationSender;
-            _hold = hold;
 
             var groups = zanoConfiguration.GroupByWallet();
             var byCrypto = new Dictionary<string, ZanoWalletGroup>(StringComparer.OrdinalIgnoreCase);
@@ -644,10 +641,11 @@ namespace BTCPayServer.Plugins.Zano.Services
             var start = NextWorkIndex(work.Select(r => r.Key).ToList(), _reconcileCursor.TryGetValue(walletKey, out var lastKey) ? lastKey : null);
             string lastAttemptedKey = null;
             var probeCircuitOpen = false;
-            var pendingUnaccounts = new List<(CryptoScanContext Ctx, InvoiceEntity Invoice, PaymentEntity Payment, ZanoPaymentData Details)>();
+            var due = new List<(CryptoScanContext Ctx, InvoiceEntity Invoice, PaymentEntity Payment, ZanoPaymentData Details)>();
+            var dueKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var evidence = _lossEvidence.GetOrAdd(walletKey, _ => new ZanoLossEvidence());
             evidence.Retain(work.Where(r => r.Payment.Status == PaymentStatus.Settled)
-                .Select(r => ZanoHeldPayment.KeyOf(r.Ctx.CryptoCode, r.Payment.Id)).ToHashSet(StringComparer.OrdinalIgnoreCase));
+                .Select(r => r.Key).ToHashSet(StringComparer.OrdinalIgnoreCase));
 
             for (var i = 0; i < work.Count; i++)
             {
@@ -668,9 +666,12 @@ namespace BTCPayServer.Plugins.Zano.Services
                     updated.Add((existing, invoice));
                     continue;
                 }
+                if (IsHoldPastWindow(existing, existingDetails, now))
+                {
+                    continue;
+                }
 
                 var dropKey = DropDetectionKey(existingDetails.TransactionId, existingDetails.PaymentId, existingDetails.AssetId);
-                var holdKey = ZanoHeldPayment.KeyOf(ctx.CryptoCode, existing.Id);
                 if (matchedByCrypto.TryGetValue(ctx.CryptoCode, out var matched) && matched.Contains(dropKey))
                 {
                     Seen(NextAnswer());
@@ -797,7 +798,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                 }
 
                 // Both sources agree the settled payment's transaction is gone.
-                if (evidence.Missing(holdKey, probe.Answer))
+                if (evidence.Missing(key, probe.Answer))
                 {
                     // A payment that settled in the last minute may not be selected yet.
                     ForgetSelection(walletGroup);
@@ -805,9 +806,9 @@ namespace BTCPayServer.Plugins.Zano.Services
                 existingDetails.MissingPollCount++;
                 if (ShouldUnaccountMissingPayment(existing.Status, existingDetails.MissingPollCount))
                 {
-                    // Applied after the loop, once the pass knows how many payments it
-                    // would invalidate (see ZanoUnaccountingHold.Decide).
-                    pendingUnaccounts.Add((ctx, invoice, existing, existingDetails));
+                    // Decided after the loop, once the pass knows how many payments are missing.
+                    due.Add((ctx, invoice, existing, existingDetails));
+                    dueKeys.Add(key);
                     continue;
                 }
                 RefreshReconciliationActive(existingDetails, existing.Status, existing.ReceivedTime, now);
@@ -818,15 +819,15 @@ namespace BTCPayServer.Plugins.Zano.Services
                 // joint misses.
                 void Seen(long answer)
                 {
-                    _hold.Seen(walletKey, holdKey);
                     if (existing.Status != PaymentStatus.Settled)
                     {
                         return;
                     }
-                    evidence.Seen(holdKey, answer);
+                    evidence.Seen(key, answer);
                     if (existingDetails.MissingPollCount != 0)
                     {
                         existingDetails.MissingPollCount = 0;
+                        EndHold(existingDetails, invoice, now);
                         RefreshReconciliationActive(existingDetails, existing.Status, existing.ReceivedTime, now);
                         existing.Details = JToken.FromObject(existingDetails, ctx.Handler.Serializer);
                         updated.Add((existing, invoice));
@@ -844,108 +845,96 @@ namespace BTCPayServer.Plugins.Zano.Services
                     }
                     else
                     {
-                        evidence.Unanswered(holdKey, answer);
+                        evidence.Unanswered(key, answer);
                     }
                 }
             }
 
             // Circuit breaker: when more settled payments are lost than an ordinary reorg
-            // explains, change none of them except those a server admin has approved by
-            // name (see ZanoUnaccountingHold). The stored miss count of the rest stays one
-            // short of the threshold, so every later pass decides again and the hold lasts
-            // as long as the condition does. An approval never skips a check: only payments
-            // this pass itself found missing on the daemon and in the wallet get here.
-            var unaccounted = new List<string>();
-            if (pendingUnaccounts.Count > 0)
+            // explains, none of them is marked. They go on hold, and with them the ones that
+            // have not had all their checks yet: if some come back, the rest stays on hold.
+            if (due.Count > 0)
             {
-                var ready = pendingUnaccounts.Select(p => HeldPayment(p.Ctx, p.Invoice, p.Payment, p.Details)).ToList();
-                var readyKeys = ready.Select(p => p.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                var firstMiss = evidence.LatestFirstMissOf(readyKeys);
-                var suspected = new List<ZanoHeldPayment>();
-                var lostRecently = new List<string>();
-                var unknown = 0;
-                foreach (var (ctx, invoice, payment, _) in work)
+                var firstMiss = evidence.LatestFirstMissOf(dueKeys);
+                var missing = due.ToList();
+                var lostEarlier = 0;
+                // Payments this pass did not load could be missing too. All assets of a
+                // wallet share its endpoints and database, so this does not last.
+                var unknown = allPaymentsLoaded ? 0 : LossLimit;
+                foreach (var (ctx, invoice, payment, key) in work)
                 {
                     var details = ctx.Handler.ParsePaymentDetails(payment.Details);
-                    var key = ZanoHeldPayment.KeyOf(ctx.CryptoCode, payment.Id);
-                    if (details == null || readyKeys.Contains(key))
+                    if (details == null || dueKeys.Contains(key))
                     {
                         continue;
                     }
-                    if (details.UnaccountedAt is { } lostAt && now - DateTimeOffset.FromUnixTimeSeconds(lostAt) < ZanoUnaccountingHold.LossWindow)
+                    var unmatched = payment.Status == PaymentStatus.Settled && !IsHoldPastWindow(payment, details, now)
+                                    && !(matchedByCrypto.TryGetValue(ctx.CryptoCode, out var matched)
+                                         && matched.Contains(DropDetectionKey(details.TransactionId, details.PaymentId, details.AssetId)));
+                    if (unmatched && details.MissingPollCount > 0)
                     {
-                        lostRecently.Add(key);
+                        missing.Add((ctx, invoice, payment, details));
                     }
-                    if (payment.Status != PaymentStatus.Settled
-                        || (matchedByCrypto.TryGetValue(ctx.CryptoCode, out var matched)
-                            && matched.Contains(DropDetectionKey(details.TransactionId, details.PaymentId, details.AssetId))))
+                    else if (WentMissingRecently(details, now))
                     {
-                        continue;
+                        lostEarlier++;
                     }
-                    if (details.MissingPollCount > 0)
-                    {
-                        suspected.Add(HeldPayment(ctx, invoice, payment, details));
-                    }
-                    else if (!evidence.IsAccountedForSince(key, firstMiss))
+                    else if (unmatched && !evidence.IsAccountedForSince(key, firstMiss))
                     {
                         unknown++;
                     }
                 }
-                if (!allPaymentsLoaded)
-                {
-                    // Payments this pass did not load could be missing too. All assets of a
-                    // wallet share its endpoints and database, so this does not last.
-                    unknown += MaxUnapprovedLosses;
-                }
 
-                var decision = _hold.Decide(walletKey, ready, MaxUnapprovedLosses, now, suspected, lostRecently, unknown);
-                if (decision.Waiting > 0 && ShouldLogCritical($"unaccount-wait:{walletKey}", now))
+                var ready = due.Where(p => p.Details.HeldAt is null).ToList();
+                if (missing.Count + lostEarlier > LossLimit)
                 {
-                    _logger.LogWarning(
-                        "Zano reconciliation: {Count} settled payments look lost. They are not changed until the wallet's other settled payments have been checked again",
-                        decision.Waiting);
-                }
-                if (decision.ApprovedBy.Count > 0)
-                {
-                    // What stays on hold beside approved payments is news to the operator.
-                    _holdNotifiedAt.TryRemove(walletKey, out _);
-                }
-                if (decision.HeldNow > 0)
-                {
-                    if (ShouldLogCritical($"unaccount-hold:{walletKey}", now))
+                    var added = missing.Where(p => p.Details.HeldAt is null).ToList();
+                    if (added.Count > 0)
                     {
                         _logger.LogCritical(
-                            "Zano reconciliation: {Count} settled payments look lost and are on hold, because more than {Limit} went missing within {Minutes} minutes; they were not changed. Check that BTCPAY_ZANO_DAEMON_URI and BTCPAY_ZANO_WALLET_DAEMON_URI point at healthy nodes on the same chain before trusting a loss this large. If it is real, a server admin can review and accept it at {Path}",
-                            decision.HeldTotal, MaxUnapprovedLosses, (int)ZanoUnaccountingHold.LossWindow.TotalMinutes, ZanoUnaccountingHold.ReviewPath);
+                            "Zano reconciliation: {Count} settled payments look lost and are now on hold, because more than {Limit} went missing within {Minutes} minutes. They stay settled. Check that BTCPAY_ZANO_DAEMON_URI and BTCPAY_ZANO_WALLET_DAEMON_URI point at healthy nodes on the same chain. If the loss is real, tell the stores:{Payments}",
+                            added.Count, LossLimit, (int)LossWindow.TotalMinutes,
+                            string.Concat(added.Select(p => FormattableString.Invariant(
+                                $"\n  invoice {p.Invoice.Id}, store {p.Invoice.StoreId}, {p.Payment.Value} {p.Payment.Currency}, tx {p.Details.TransactionId}"))));
                     }
-                    stats.Held += decision.HeldNow;
-                    await NotifyUnaccountingHeldAsync(walletKey, decision.HeldTotal, now);
-                }
-
-                foreach (var (pendingCtx, pendingInvoice, payment, details) in pendingUnaccounts)
-                {
-                    var holdKey = ZanoHeldPayment.KeyOf(pendingCtx.CryptoCode, payment.Id);
-                    if (!decision.Apply.Contains(holdKey))
+                    foreach (var (ctx, invoice, payment, details) in added)
                     {
-                        continue;
+                        details.HeldAt = now.ToUnixTimeSeconds();
+                        RefreshReconciliationActive(details, payment.Status, payment.ReceivedTime, now);
+                        payment.Details = JToken.FromObject(details, ctx.Handler.Serializer);
+                        updated.Add((payment, invoice));
                     }
-                    payment.Status = PaymentStatus.Unaccounted;
-                    details.UnaccountedAt = now.ToUnixTimeSeconds();
-                    details.LossEpisode++;
-                    // ConfirmationCount/BlockHeight are deliberately kept: they preserve
-                    // the last known chain position for the merchant's review.
-                    QueueAlertLogged(pendingInvoice, details, ZanoPaymentReconciliationNotification.Kind.PaymentLost, payment.Status, now);
-                    _logger.LogCritical(
-                        "Zano reconciliation: settled payment lost its transaction (absent from daemon chain+pool and from wallet after {Threshold} checks); payment marked Unaccounted ({Reason}) but invoice {InvoiceId} REMAINS {InvoiceStatus} — reconciliation never changes an invoice. Merchant alert queued (episode L{Episode}). pid={Pid} tx={Tx}",
-                        DropDetectionThreshold,
-                        decision.ApprovedBy.TryGetValue(holdKey, out var approvedBy) ? $"loss approved by {approvedBy}" : "within the limit for losses without approval",
-                        pendingInvoice.Id, pendingInvoice.Status, details.LossEpisode, details.PaymentId, details.TransactionId);
-                    RefreshReconciliationActive(details, payment.Status, payment.ReceivedTime, now);
-                    payment.Details = JToken.FromObject(details, pendingCtx.Handler.Serializer);
-                    updated.Add((payment, pendingInvoice));
-                    unaccounted.Add(holdKey);
                 }
-                stats.Unaccounted += unaccounted.Count;
+                else if (missing.Count + lostEarlier + unknown > LossLimit)
+                {
+                    // Not a hold: the next passes answer it one way or the other.
+                    if (ready.Count > 0 && ShouldLogCritical($"unaccount-wait:{walletKey}", now))
+                    {
+                        _logger.LogWarning(
+                            "Zano reconciliation: {Count} settled payments look lost. They are not changed until the wallet's other settled payments have been checked again",
+                            ready.Count);
+                    }
+                }
+                else
+                {
+                    foreach (var (ctx, invoice, payment, details) in ready)
+                    {
+                        payment.Status = PaymentStatus.Unaccounted;
+                        details.UnaccountedAt = now.ToUnixTimeSeconds();
+                        details.LossEpisode++;
+                        // ConfirmationCount/BlockHeight are deliberately kept: they preserve
+                        // the last known chain position for the merchant's review.
+                        QueueAlertLogged(invoice, details, ZanoPaymentReconciliationNotification.Kind.PaymentLost, payment.Status, now);
+                        _logger.LogCritical(
+                            "Zano reconciliation: settled payment lost its transaction (absent from daemon chain+pool and from wallet after {Threshold} checks); payment marked Unaccounted but invoice {InvoiceId} REMAINS {InvoiceStatus} — reconciliation never changes an invoice. Merchant alert queued (episode L{Episode}). pid={Pid} tx={Tx}",
+                            DropDetectionThreshold, invoice.Id, invoice.Status, details.LossEpisode, details.PaymentId, details.TransactionId);
+                        RefreshReconciliationActive(details, payment.Status, payment.ReceivedTime, now);
+                        payment.Details = JToken.FromObject(details, ctx.Handler.Serializer);
+                        updated.Add((payment, invoice));
+                    }
+                    stats.Unaccounted += ready.Count;
+                }
+                stats.Held += missing.Count(p => p.Details.HeldAt.HasValue);
             }
 
             // Resume point: the row AFTER the last one attempted (attempted = a probe was
@@ -958,8 +947,6 @@ namespace BTCPayServer.Plugins.Zano.Services
             if (updated.Count > 0)
             {
                 await UpdatePaymentsAsync(updated.Select(t => t.Payment).ToList());
-                // Only now: an approval is not used up by a write that failed.
-                _hold.Applied(walletKey, unaccounted, now);
                 foreach (var group in updated.GroupBy(e => e.Invoice))
                 {
                     _eventAggregator.Publish(new InvoiceNeedUpdateEvent(group.Key.Id));
@@ -973,10 +960,8 @@ namespace BTCPayServer.Plugins.Zano.Services
             {
                 await DeliverPendingAlertsAsync(ctx, cancellationToken);
             }
+            await AlertHeldPaymentsAsync(work.Select(r => (r.Ctx, r.Invoice, r.Payment)), now);
         }
-
-        private static ZanoHeldPayment HeldPayment(CryptoScanContext ctx, InvoiceEntity invoice, PaymentEntity payment, ZanoPaymentData details)
-            => new(ctx.CryptoCode, payment.Id, invoice.Id, invoice.Status.ToString(), details.TransactionId, payment.Value, payment.Currency);
 
         private static string WorkKey(string cryptoCode, string invoiceId, string paymentId)
             => $"{cryptoCode}\u001f{invoiceId}\u001f{paymentId}";
@@ -1362,11 +1347,14 @@ namespace BTCPayServer.Plugins.Zano.Services
         // Per-payment eligibility, from durable state only:
         //  - any merchant alert still undelivered (regardless of status or age), or
         //  - inside the settlement window (SettledAt, or Created for old rows), or
+        //  - counting toward the loss limit, or
         //  - an in-flight sub-threshold miss sequence (never abandoned at the boundary), or
         //  - Unaccounted and inside the recovery window.
+        // A hold is not a sequence in flight: it ends with the settlement window, once the
+        // server admins were told about it.
         public static bool NeedsReconciliation(PaymentStatus? status, ZanoPaymentData details, DateTimeOffset created, DateTimeOffset now)
         {
-            if (details?.HasPendingAlert == true)
+            if (details?.HasPendingAlert == true || details?.HasPendingHoldAlert == true)
             {
                 return true;
             }
@@ -1378,7 +1366,8 @@ namespace BTCPayServer.Plugins.Zano.Services
             {
                 return false;
             }
-            if (details.MissingPollCount > 0 && status == PaymentStatus.Settled)
+            if (WentMissingRecently(details, now)
+                || (details.MissingPollCount > 0 && status == PaymentStatus.Settled && details.HeldAt is null))
             {
                 return true;
             }
@@ -1399,6 +1388,11 @@ namespace BTCPayServer.Plugins.Zano.Services
                 : created;
             return now - anchor <= SettledReconciliationWindow;
         }
+
+        // Such a payment stays settled and is not looked up any more, even while its invoice
+        // is still scanned.
+        private static bool IsHoldPastWindow(PaymentEntity payment, ZanoPaymentData details, DateTimeOffset now)
+            => details.HeldAt.HasValue && !IsWithinReconciliationWindow(details.SettledAt, payment.ReceivedTime, now);
 
         // The last (cache TTL + threshold polls) of the window: cached daemon positives
         // are not trusted here, so a drop can still accumulate enough conclusive misses
@@ -1712,36 +1706,70 @@ namespace BTCPayServer.Plugins.Zano.Services
             return null;
         }
 
-        // Most settled payments of a wallet that may be lost within
-        // ZanoUnaccountingHold.LossWindow and still be marked Unaccounted without a server
-        // admin. Above it no more are marked and a critical error is logged instead
-        // (blast-radius cap). An approval names single payments and never raises this number.
-        internal const int MaxUnapprovedLosses = 3;
+        // Most settled payments of a wallet that may go missing within LossWindow and still be
+        // marked Unaccounted. When more do, all that are missing go on hold instead
+        // (blast-radius cap), because a faulty or wrong node is the usual cause.
+        internal const int LossLimit = 3;
 
-        // A hold lasts as long as its cause, and the notification stays in the operator's
-        // list until it is read, so it is repeated far less often than the critical log.
-        internal static readonly TimeSpan HoldNotificationInterval = TimeSpan.FromHours(6);
-        private readonly ConcurrentDictionary<string, DateTimeOffset> _holdNotifiedAt = new(StringComparer.Ordinal);
+        // How long a payment counts toward the limit after it was marked, went on hold or came
+        // back from it. It has to outlast the spread between payments that vanish together
+        // (a cached daemon answer lives 5 minutes, then come 5 polls) and the reorganization
+        // or node fault behind it.
+        internal static readonly TimeSpan LossWindow = TimeSpan.FromHours(1);
 
-        internal async Task NotifyUnaccountingHeldAsync(string walletKey, int paymentCount, DateTimeOffset now)
+        private static bool WentMissingRecently(ZanoPaymentData details, DateTimeOffset now)
+            => now - DateTimeOffset.FromUnixTimeSeconds(new[] { details.UnaccountedAt, details.HeldAt, details.HoldEndedAt }.Max() ?? 0) < LossWindow;
+
+        // The daemon or the wallet lists the payment again.
+        private void EndHold(ZanoPaymentData details, InvoiceEntity invoice, DateTimeOffset now)
         {
-            if (_holdNotifiedAt.TryGetValue(walletKey, out var last) && now - last < HoldNotificationInterval)
+            if (details.HeldAt is null)
             {
                 return;
             }
+            details.HeldAt = null;
+            details.HoldEndedAt = now.ToUnixTimeSeconds();
+            _logger.LogInformation("Zano reconciliation: the payment on hold on invoice {InvoiceId} was found again", invoice.Id);
+        }
+
+        // The server admins hear about payments on hold at once, and about payments added
+        // later at most once per interval. Read from the payment rows, so a restart neither
+        // repeats an alert nor forgets one.
+        internal static readonly TimeSpan HoldAlertInterval = TimeSpan.FromHours(1);
+
+        private async Task AlertHeldPaymentsAsync(
+            IEnumerable<(CryptoScanContext Ctx, InvoiceEntity Invoice, PaymentEntity Payment)> payments, DateTimeOffset now)
+        {
+            var rows = payments.Select(p => (p.Ctx, p.Invoice, p.Payment, Details: p.Ctx.Handler.ParsePaymentDetails(p.Payment.Details)))
+                .Where(r => r.Details != null).ToList();
+            // Added ones first, in case the alert cannot list them all.
+            var held = rows.Where(r => r.Details.HasPendingHoldAlert || (r.Details.HeldAt.HasValue && !IsHoldPastWindow(r.Payment, r.Details, now)))
+                .OrderByDescending(r => r.Details.HasPendingHoldAlert).ToList();
+            if (!held.Any(r => r.Details.HasPendingHoldAlert)
+                || rows.Any(r => r.Details.HoldAlertedAt is { } last && now - DateTimeOffset.FromUnixTimeSeconds(last) < HoldAlertInterval))
+            {
+                return;
+            }
+            var invoiceIds = held.Select(r => r.Invoice.Id).Distinct().ToList();
             try
             {
                 await SendNotificationAsync(new AdminScope(), new ZanoReconciliationHeldNotification
                 {
-                    PaymentCount = paymentCount,
-                    Limit = MaxUnapprovedLosses
+                    PaymentCount = held.Count,
+                    InvoiceCount = invoiceIds.Count,
+                    InvoiceIds = invoiceIds.Take(ZanoReconciliationHeldNotification.MaxInvoiceIds).ToList()
                 });
-                // Only a delivered notification counts; a failed one is retried next pass.
-                _holdNotifiedAt[walletKey] = now;
+                foreach (var (ctx, _, payment, details) in held)
+                {
+                    details.HoldAlertedAt = now.ToUnixTimeSeconds();
+                    RefreshReconciliationActive(details, payment.Status, payment.ReceivedTime, now);
+                    payment.Details = JToken.FromObject(details, ctx.Handler.Serializer);
+                }
+                await UpdatePaymentsAsync(held.Select(r => r.Payment).ToList());
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Zano reconciliation: failed to send the on-hold notification");
+                _logger.LogError(ex, "Zano reconciliation: the alert about payments on hold failed; it is tried again on the next poll");
             }
         }
 
@@ -2164,6 +2192,10 @@ namespace BTCPayServer.Plugins.Zano.Services
                 details.LossEpisode = oldDetails?.LossEpisode ?? 0;
                 details.RegressionEpisode = oldDetails?.RegressionEpisode ?? 0;
                 details.PendingAlerts = oldDetails?.PendingAlerts;
+                details.HeldAt = oldDetails?.HeldAt;
+                details.HoldEndedAt = oldDetails?.HoldEndedAt;
+                details.HoldAlertedAt = oldDetails?.HoldAlertedAt;
+                EndHold(details, invoice, UtcNow);
                 details.MissingPollCount = 0;
 
                 if (invoice.Status == InvoiceStatus.Settled || IsClosedUnsettled(invoice.Status))

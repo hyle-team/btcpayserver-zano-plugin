@@ -142,7 +142,7 @@ public class ZanoReconciliationGuardTests
         var rpc = new ZanoRpcProvider(configuration, new EventAggregator(new Logs()), factory.Object, NullLogger<JsonRpcClient>.Instance);
         rpc.Summaries["ZANO"] = new ZanoRpcProvider.ZanoSummary { Synced = true, WalletAvailable = true, WalletHeight = walletHeight };
         return new ZanoListener(null, new EventAggregator(new Logs()), rpc, configuration,
-            null, NullLogger<ZanoListener>.Instance, null, null, null, null);
+            null, NullLogger<ZanoListener>.Instance, null, null, null);
     }
 
     private sealed class TxDetailsTransport(string view, long walletHeight) : HttpMessageHandler

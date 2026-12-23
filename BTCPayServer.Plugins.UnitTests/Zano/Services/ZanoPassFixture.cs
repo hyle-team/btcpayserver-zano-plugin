@@ -55,6 +55,12 @@ internal static class ZanoPassFixture
         Enumerable.Range(1, count).Select(n => Invoice(n, status, PaymentStatus.Settled, missingPolls: 4)).ToArray();
 
     public static PaymentEntity Payment(this InvoiceEntity invoice) => invoice.GetPayments(false).Single();
+    public static string TxOf(InvoiceEntity invoice) => invoice.Payment().Id.Split('#')[0];
+    public static ZanoPaymentData Details(InvoiceEntity invoice) => invoice.Payment().Details.ToObject<ZanoPaymentData>(BlobSerializer.CreateSerializer().Serializer)!;
+    public static void SetDetail(InvoiceEntity invoice, string name, JToken value) => invoice.Payment().Details[name] = value;
+
+    public static void AssertStatus(PaymentStatus expected, params InvoiceEntity[] invoices)
+        => Assert.All(invoices, i => Assert.Equal(expected, i.Payment().Status));
 
     // An invoice long past its monitoring date, with nothing recorded.
     public static InvoiceEntity OldInvoice(int n, InvoiceStatus status = InvoiceStatus.Expired)
@@ -131,13 +137,13 @@ internal static class ZanoPassFixture
 
     // Runs real passes; invoices, payment writes and notifications stay in memory. scanned
     // is what core and the reconciliation selection return, Database what a lookup finds.
-    public sealed class PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener> logger, ZanoUnaccountingHold hold, ZanoSpecificBtcPayNetwork network, ZanoRpcProvider provider)
+    public sealed class PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener> logger, ZanoSpecificBtcPayNetwork network, ZanoRpcProvider provider)
         : ZanoListener(null, new EventAggregator(new Logs()), provider, Configuration(),
             new BTCPayNetworkProvider([network], new NBXplorerNetworkProvider(ChainName.Regtest), new Logs()), logger,
-            new PaymentMethodHandlerDictionary([new ZanoPaymentMethodHandler(network, provider, null)]), null, null, hold)
+            new PaymentMethodHandlerDictionary([new ZanoPaymentMethodHandler(network, provider, null)]), null, null)
     {
-        public PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener>? logger = null, ZanoUnaccountingHold? hold = null)
-            : this(rpc, scanned, logger ?? new CapturingLogger(), hold ?? new ZanoUnaccountingHold(),
+        public PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener>? logger = null)
+            : this(rpc, scanned, logger ?? new CapturingLogger(),
                 new ZanoSpecificBtcPayNetwork { CryptoCode = "ZANO", Divisibility = 12, AssetId = ZanoAssets.NativeAssetId, IsNative = true }, Rpc(rpc))
         {
         }
