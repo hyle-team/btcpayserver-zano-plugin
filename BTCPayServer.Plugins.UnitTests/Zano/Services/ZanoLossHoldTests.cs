@@ -393,7 +393,7 @@ public class ZanoLossHoldTests
         await listener.PollAsync(3);
 
         Assert.Equal(4, Assert.IsType<ZanoReconciliationHeldNotification>(Assert.Single(listener.Sent).Notification).PaymentCount);
-        Assert.All(invoices, i => Assert.False(NeedsReconciliation(i, listener.UtcNow)));
+        Assert.All(invoices, i => Assert.False(NeedsReconciliation(i, listener.UtcNow + ZanoListener.HoldAlertInterval)));
     }
 
     // Payments that come and go: one alert, not one for each time.
@@ -416,6 +416,37 @@ public class ZanoLossHoldTests
         listener.ClockOffset += ZanoListener.HoldAlertInterval;
         await listener.PollAsync(2);
         Assert.Equal(2, listener.Sent.Count);
+    }
+
+    // An alert that had to wait can go out when the 48 hours of its payments are over.
+    [Fact]
+    public async Task TheHourlyLimitOutlastsTheWindowOfTheAlertedPayments()
+    {
+        var alerted = LostPayments(4);
+        var now = DateTimeOffset.UtcNow;
+        Assert.All(alerted, i =>
+        {
+            SetDetail(i, "settledAt", now.AddHours(-49).ToUnixTimeSeconds());
+            SetDetail(i, "heldAt", now.AddMinutes(-70).ToUnixTimeSeconds());
+            SetDetail(i, "holdAlertedAt", now.AddMinutes(-10).ToUnixTimeSeconds());
+        });
+        var added = LostPayments(8)[4..];
+        var listener = new PassListener(new FakeRpc(), []);
+
+        await PollSelectedAsync();
+        Assert.All(added, i => Assert.True(IsHeld(i)));
+        Assert.Empty(listener.Sent);
+
+        listener.ClockOffset += TimeSpan.FromMinutes(50);
+        await PollSelectedAsync();
+        Assert.Equal(added.Select(i => i.Id), Assert.IsType<ZanoReconciliationHeldNotification>(Assert.Single(listener.Sent).Notification).InvoiceIds);
+
+        // As the database query selects them.
+        Task PollSelectedAsync()
+        {
+            listener.Scanned = alerted.Concat(added).Where(i => NeedsReconciliation(i, listener.UtcNow)).ToArray();
+            return listener.PollAsync(1);
+        }
     }
 
     [Fact]

@@ -1347,7 +1347,7 @@ namespace BTCPayServer.Plugins.Zano.Services
         // Per-payment eligibility, from durable state only:
         //  - any merchant alert still undelivered (regardless of status or age), or
         //  - inside the settlement window (SettledAt, or Created for old rows), or
-        //  - counting toward the loss limit, or
+        //  - counting toward the loss limit, or the next hold alert waits because of it, or
         //  - an in-flight sub-threshold miss sequence (never abandoned at the boundary), or
         //  - Unaccounted and inside the recovery window.
         // A hold is not a sequence in flight: it ends with the settlement window, once the
@@ -1366,7 +1366,7 @@ namespace BTCPayServer.Plugins.Zano.Services
             {
                 return false;
             }
-            if (WentMissingRecently(details, now)
+            if (WentMissingRecently(details, now) || WasAlertedRecently(details, now)
                 || (details.MissingPollCount > 0 && status == PaymentStatus.Settled && details.HeldAt is null))
             {
                 return true;
@@ -1737,6 +1737,9 @@ namespace BTCPayServer.Plugins.Zano.Services
         // repeats an alert nor forgets one.
         internal static readonly TimeSpan HoldAlertInterval = TimeSpan.FromHours(1);
 
+        private static bool WasAlertedRecently(ZanoPaymentData details, DateTimeOffset now)
+            => now - DateTimeOffset.FromUnixTimeSeconds(details.HoldAlertedAt ?? 0) < HoldAlertInterval;
+
         private async Task AlertHeldPaymentsAsync(
             IEnumerable<(CryptoScanContext Ctx, InvoiceEntity Invoice, PaymentEntity Payment)> payments, DateTimeOffset now)
         {
@@ -1746,7 +1749,7 @@ namespace BTCPayServer.Plugins.Zano.Services
             var held = rows.Where(r => r.Details.HasPendingHoldAlert || (r.Details.HeldAt.HasValue && !IsHoldPastWindow(r.Payment, r.Details, now)))
                 .OrderByDescending(r => r.Details.HasPendingHoldAlert).ToList();
             if (!held.Any(r => r.Details.HasPendingHoldAlert)
-                || rows.Any(r => r.Details.HoldAlertedAt is { } last && now - DateTimeOffset.FromUnixTimeSeconds(last) < HoldAlertInterval))
+                || rows.Any(r => WasAlertedRecently(r.Details, now)))
             {
                 return;
             }

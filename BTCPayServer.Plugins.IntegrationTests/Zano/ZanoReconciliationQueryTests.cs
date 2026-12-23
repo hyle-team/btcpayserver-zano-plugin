@@ -61,8 +61,8 @@ public class ZanoReconciliationQueryTests(ITestOutputHelper helper) : ZanoIntegr
         Assert.Equal(["late", "late-invalid", "marked"], selected.Order());
     }
 
-    // A payment on hold is loaded for its 48 hours, and longer only until the admins were told
-    // and it no longer counts toward the limit.
+    // A payment on hold is loaded for its 48 hours. Longer only until the admins were told, and
+    // for an hour while it counts toward the limit or its alert delays the next one.
     [Fact]
     public async Task SelectsHeldPaymentsUntilTheir48HoursAreOver()
     {
@@ -73,15 +73,15 @@ public class ZanoReconciliationQueryTests(ITestOutputHelper helper) : ZanoIntegr
         var method = PaymentTypes.CHAIN.GetPaymentMethodId("ZANO");
         using (var db = repository.DbContextFactory.CreateContext())
         {
-            foreach (var (id, settledHoursAgo, heldHoursAgo, alerted) in new[]
+            foreach (var (id, settledHoursAgo, heldHoursAgo, alertedHoursAgo) in new (string, int, int, int?)[]
             {
-                ("inside", 47, 5, true),
-                ("over", 49, 5, true),
-                ("over-not-alerted", 49, 5, false),
-                ("over-still-counts", 49, 0, true)
+                ("inside", 47, 5, 5),
+                ("over", 49, 5, 5),
+                ("over-just-alerted", 49, 5, 0),
+                ("over-not-alerted", 49, 5, null),
+                ("over-still-counts", 49, 0, null)
             })
             {
-                var held = now.AddHours(-heldHoursAgo).ToUnixTimeSeconds();
                 var invoice = new InvoiceData { Id = id, Created = now.AddDays(-3), Status = "Settled", Blob2 = "{}" };
                 db.Payments.Add(new PaymentData
                 {
@@ -96,8 +96,8 @@ public class ZanoReconciliationQueryTests(ITestOutputHelper helper) : ZanoIntegr
                         {
                             ["missingPollCount"] = 5,
                             ["settledAt"] = now.AddHours(-settledHoursAgo).ToUnixTimeSeconds(),
-                            ["heldAt"] = held,
-                            ["holdAlertedAt"] = alerted ? held : null
+                            ["heldAt"] = now.AddHours(-heldHoursAgo).ToUnixTimeSeconds(),
+                            ["holdAlertedAt"] = alertedHoursAgo is { } h ? now.AddHours(-h).ToUnixTimeSeconds() : null
                         }
                     }.ToString()
                 });
@@ -108,7 +108,7 @@ public class ZanoReconciliationQueryTests(ITestOutputHelper helper) : ZanoIntegr
 
         var selected = await listener.SelectReconciliationInvoiceIds(method, now, TestContext.Current.CancellationToken);
 
-        Assert.Equal(["inside", "over-not-alerted", "over-still-counts"], selected.Order());
+        Assert.Equal(["inside", "over-just-alerted", "over-not-alerted", "over-still-counts"], selected.Order());
     }
 
     // While the closed invoices cannot be read, no lost payment is marked.
