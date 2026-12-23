@@ -47,6 +47,9 @@ namespace BTCPayServer.Plugins.Zano.Services
 
         public void Attempted(ZanoReceipt receipt) => _attempted.Add(receipt.Id);
 
+        // It joined a pass that had no time to look it up. It goes first again.
+        public void NotReached(string receiptId) => _attempted.Remove(receiptId);
+
         public void Done(string receiptId)
         {
             _done.Add(receiptId);
