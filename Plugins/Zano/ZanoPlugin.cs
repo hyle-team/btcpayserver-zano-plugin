@@ -101,6 +101,7 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
         services.AddHostedService<ZanoListener>();
         services.AddHostedService<ZanoLoadUpService>();
         services.AddSingleton<INotificationHandler, ZanoPaymentReconciliationNotification.Handler>();
+        services.AddSingleton<INotificationHandler, ZanoReconciliationHeldNotification.Handler>();
 
         services.AddUIExtension("store-wallets-nav", "/Views/Zano/StoreWalletsNavZanoExtension.cshtml");
         services.AddUIExtension("store-invoices-payments", "/Views/Zano/ViewZanoPaymentData.cshtml");
@@ -195,6 +196,13 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
             return result;
         }
 
+        if (IsRemotePlainHttp(daemonUri))
+        {
+            logger.LogWarning(
+                "BTCPAY_{CryptoCode}_DAEMON_URI points at {Host} over plain HTTP. The daemon decides whether settled payments still exist on chain; use a local node or a TLS endpoint you control.",
+                NativeCryptoCode, daemonUri.Host);
+        }
+
         foreach (var zanoNetwork in supportedNetworks)
         {
             result.ZanoConfigurationItems.Add(zanoNetwork.CryptoCode, new ZanoConfigurationItem
@@ -205,5 +213,37 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
             });
         }
         return result;
+    }
+
+    // Plain HTTP to a host that is not loopback, a private address or a single-label
+    // (container/LAN) name: the RPC crosses networks nobody here controls.
+    internal static bool IsRemotePlainHttp(Uri uri)
+    {
+        if (uri is null || !string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        if (uri.IsLoopback)
+        {
+            return false;
+        }
+        if (System.Net.IPAddress.TryParse(uri.Host.Trim('[', ']'), out var ip))
+        {
+            if (ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6UniqueLocal)
+            {
+                return false;
+            }
+            var bytes = ip.MapToIPv4().GetAddressBytes();
+            if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork || ip.IsIPv4MappedToIPv6)
+            {
+                return !(bytes[0] == 10
+                         || (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31)
+                         || (bytes[0] == 192 && bytes[1] == 168)
+                         || (bytes[0] == 169 && bytes[1] == 254)
+                         || (bytes[0] == 100 && bytes[1] >= 64 && bytes[1] <= 127));
+            }
+            return true;
+        }
+        return uri.Host.Contains('.');
     }
 }
