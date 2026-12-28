@@ -535,6 +535,12 @@ namespace BTCPayServer.Plugins.Zano.Services
             // when its transaction is gone for good. That is no reason not to look for it.
             var reported = new HashSet<string>(work.Where(item => item.SettledBlock == 0 || item.Candidate.Height > 0)
                 .Select(item => item.Key), StringComparer.OrdinalIgnoreCase);
+            // The wallet has these in their block. That ends a row of checks without it, whatever
+            // the daemon says and also when there is no time to ask it.
+            foreach (var item in work.Where(item => item.Settled != null && item.SettledBlock == item.Candidate.Height))
+            {
+                evidence.InBlock(WorkKey(ctx.CryptoCode, item.Match.Invoice.Id, item.Settled.Id));
+            }
             // One answer is enough for a transaction, if it covers the payment that needs the
             // most confirmations.
             var byTransaction = work.ToLookup(item => item.Candidate.TxHash, StringComparer.OrdinalIgnoreCase);
@@ -624,18 +630,14 @@ namespace BTCPayServer.Plugins.Zano.Services
         // daemon must have another one in its place, in DropDetectionThreshold checks in a row.
         // A payment that is mined again and has enough confirmations before that stays settled.
         // A check without an answer, or on a daemon without a block at that height, does not
-        // count and does not end the row. In memory only: a restart begins again.
+        // count and does not end the row. It ends when one of the two has the payment in its
+        // block again. In memory only: a restart begins again.
         private async Task<bool> HasLostItsBlockAsync(
             string cryptoCode, string transactionId, string key, long settledBlock, long walletHeight,
             bool? daemonFollowsWalletChain, ZanoLossEvidence evidence, DaemonAnswers answers, ZanoReconciliationStats stats,
             CancellationToken probeToken, CancellationToken cancellationToken)
         {
-            if (settledBlock == 0 || walletHeight == settledBlock)
-            {
-                evidence.InBlock(key);
-                return false;
-            }
-            if (daemonFollowsWalletChain is false)
+            if (settledBlock == 0 || walletHeight == settledBlock || daemonFollowsWalletChain is false)
             {
                 return false;
             }

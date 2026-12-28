@@ -104,6 +104,8 @@ public class ZanoReorganizationTests
     [Theory]
     [InlineData("the daemon is back on the old chain, with too few blocks")]
     [InlineData("the wallet is back on the old chain")]
+    [InlineData("the wallet is back on the old chain, and the daemon does not know the payment")]
+    [InlineData("the wallet is back on the old chain, and the daemon does not answer in time")]
     [InlineData("the daemon has it in a new block, with enough confirmations")]
     public async Task FiveChecksInARowMeansWithoutAnInterruption(string oneCheck)
     {
@@ -113,6 +115,11 @@ public class ZanoReorganizationTests
         if (oneCheck.StartsWith("the wallet", StringComparison.Ordinal))
         {
             listener.Endpoints.WalletLostBlockOf.Clear();
+            if (oneCheck.EndsWith("payment", StringComparison.Ordinal))
+            {
+                listener.Endpoints.DaemonLacks.Add(Tx(1));
+            }
+            listener.Endpoints.DaemonAnswersPerPass = oneCheck.EndsWith("time", StringComparison.Ordinal) ? 0 : null;
         }
         else if (oneCheck.Contains("old chain", StringComparison.Ordinal))
         {
@@ -126,6 +133,8 @@ public class ZanoReorganizationTests
         }
         await listener.PollAsync(1);
 
+        listener.Endpoints.DaemonLacks.Clear();
+        listener.Endpoints.DaemonAnswersPerPass = null;
         ReplaceBlocks(listener);
         await listener.PollAsync(Checks - 1);
         AssertStatus(PaymentStatus.Settled, invoice);
