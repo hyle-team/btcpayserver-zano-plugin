@@ -368,6 +368,29 @@ public class ZanoReorganizationTests
         AssertStatus(gone ? PaymentStatus.Unaccounted : PaymentStatus.Processing, invoice);
     }
 
+    // Two answers fit into a poll, and the third is cut off. Six payments take three polls, and a
+    // replaced block takes five checks.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    public async Task ASlowDaemonDoesNotHideAReplacedBlock(int position)
+    {
+        var invoices = Enumerable.Range(1, 6).Select(n => Invoice(n, InvoiceStatus.Settled, PaymentStatus.Settled)).ToArray();
+        var listener = new PassListener(new FakeRpc { WalletReceipts = invoices.Select((_, i) => Receipt(i + 1)).ToList() }, invoices);
+        listener.Endpoints.DaemonAnswersPerPass = 2;
+        listener.Endpoints.WalletLostBlockOf.Add(Tx(position));
+        listener.Endpoints.DaemonHeights[Tx(position)] = 0;
+
+        await listener.PollAsync(3 * Checks);
+
+        AssertStatus(PaymentStatus.Processing, invoices[position - 1]);
+        AssertStatus(PaymentStatus.Settled, invoices.Where((_, i) => i != position - 1).ToArray());
+    }
+
     // The rows before it used up the time. It could be cut short every time, if it did not go first.
     [Fact]
     public async Task ACheckThatWasCutShortGoesFirstInTheNextPoll()
