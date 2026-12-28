@@ -6,8 +6,8 @@ We currently support the following versions of the Zano plugin for BTCPayServer:
 
 | Version | Supported   |
 |---------|-------------|
-| 1.1.x   | ✅ Yes       |
-| 1.0.x   | ❌ No        |
+| 1.2.x   | ✅ Yes       |
+| older   | ❌ No        |
 
 ## Reporting a Vulnerability
 
@@ -15,9 +15,11 @@ If you discover a security vulnerability, we strongly encourage responsible disc
 
 Please **do not** create public GitHub issues or pull requests for security-related matters.
 
-Instead, report it privately by contacting repository admins:
+Instead, report it privately to the Zano team:
 
-- Matrix: [#btcpay-zano:matrix.org](https://matrix.to/#/#btcpay-zano:matrix.org)
+- Open a ticket on https://zano.org/support and start the subject with "Security: BTCPay plugin".
+
+The team answers by email, so the report stays private as long as you do not mention it in the community chats that the same page links to.
 
 Include as much information as possible:
 - Vulnerability description
