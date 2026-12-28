@@ -246,7 +246,7 @@ public class ZanoReconciliationPassTests
         using var spent = new CancellationTokenSource();
         await spent.CancelAsync();
         Assert.Null(await listener.CheckDaemonFollowsWalletChainAsync("w", "ZANO", [new ZanoTransfer { TxHash = AnchorTx, Height = AnchorHeight }],
-            stats, spent.Token, TestContext.Current.CancellationToken));
+            new ZanoListener.DaemonAnswers(), stats, spent.Token, TestContext.Current.CancellationToken));
 
         Assert.Equal((1, 1), (stats.Lookups, stats.Inconclusive));
         Assert.Contains(logger.Entries, e => e.Level == LogLevel.Debug && e.Message.Contains("probe budget exhausted", StringComparison.Ordinal));

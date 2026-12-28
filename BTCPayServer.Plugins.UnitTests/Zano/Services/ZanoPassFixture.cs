@@ -265,6 +265,9 @@ internal static class ZanoPassFixture
         public HashSet<string> DaemonLacks { get; } = [];
         public HashSet<string> DaemonFailsOn { get; } = [];
 
+        // Asked about one of these, the daemon answers about another transaction.
+        public HashSet<string> DaemonConfuses { get; } = [];
+
         // Transactions older than the wallet's history window: only a lookup finds them.
         public HashSet<string> DaemonKnows { get; } = [];
 
@@ -298,6 +301,9 @@ internal static class ZanoPassFixture
         private CancellationTokenSource? _budget;
         public void StartPass() => _daemonAnswers = 0;
         public CancellationTokenSource StartBudget(CancellationToken cancellationToken) => _budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
+        // The next question about these hangs until the time of that step is over.
+        public HashSet<string> DaemonHangsOnceOn { get; } = [];
         public HashSet<string> WalletStillLists { get; } = [];
         public string? AddressError { get; set; }
         public Dictionary<string, int> Calls { get; } = [];
@@ -334,7 +340,7 @@ internal static class ZanoPassFixture
                 case "get_tx_details":
                     var hash = parameters.Value<string>("tx_hash")!;
                     DaemonLookups[hash] = DaemonLookups.GetValueOrDefault(hash) + 1;
-                    if (hash != AnchorTx && _daemonAnswers++ >= DaemonAnswersPerPass)
+                    if (DaemonHangsOnceOn.Remove(hash) || (hash != AnchorTx && _daemonAnswers++ >= DaemonAnswersPerPass))
                     {
                         _budget?.Cancel();
                         cancellationToken.ThrowIfCancellationRequested();
@@ -345,7 +351,7 @@ internal static class ZanoPassFixture
                         break;
                     }
                     body = DaemonHas(hash)
-                        ? new { result = new { status = "OK", tx_info = new { id = hash, keeper_block = KeeperBlock(hash) } } }
+                        ? new { result = new { status = "OK", tx_info = new { id = DaemonConfuses.Contains(hash) ? OtherAsset : hash, keeper_block = KeeperBlock(hash) } } }
                         : new { error = new { code = -14, message = "tx is not found" } };
                     break;
                 case "get_blocks_details":
@@ -368,6 +374,12 @@ internal static class ZanoPassFixture
                             })
                         }
                     };
+                    break;
+                case "getblockheaderbyheight":
+                    var height = parameters.Value<long>("height");
+                    body = height < DaemonSize
+                        ? new { result = new { status = "OK", block_header = new { height, hash = height.ToString("x64"), orphan_status = false } } }
+                        : new { error = new { code = -2, message = "Height is above the top" } };
                     break;
                 default:
                     throw new InvalidOperationException("Unexpected RPC.");

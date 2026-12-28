@@ -23,7 +23,7 @@ public class ZanoChainEvidenceTests
         var daemon = new JsonRpcClient(new Uri("http://daemon.invalid"), client);
         var result = await new ZanoChainEvidence().CountConfirmationsAsync(
             daemon, RangeTransport.TransactionId, 100, 40, TestContext.Current.CancellationToken);
-        Assert.Equal((long?)expected, result);
+        Assert.Equal((long?)expected, result?.For(40));
     }
 
     [Fact]
@@ -35,8 +35,11 @@ public class ZanoChainEvidenceTests
         var evidence = new ZanoChainEvidence();
         var token = TestContext.Current.CancellationToken;
 
-        Assert.Null(await evidence.CountConfirmationsAsync(daemon, RangeTransport.TransactionId, 100, 250, token));
-        Assert.Equal(250, await evidence.CountConfirmationsAsync(daemon, RangeTransport.TransactionId, 100, 250, token));
+        // The payment that needs 250 has to wait. Others of the transaction do not.
+        var count = (await evidence.CountConfirmationsAsync(daemon, RangeTransport.TransactionId, 100, 250, token))!.Value;
+        Assert.Null(count.For(250));
+        Assert.Equal(128, count.For(128));
+        Assert.Equal(250, (await evidence.CountConfirmationsAsync(daemon, RangeTransport.TransactionId, 100, 250, token))?.For(250));
         Assert.Equal(1, transport.InclusionReads);
     }
 
@@ -50,7 +53,7 @@ public class ZanoChainEvidenceTests
         var daemon = new JsonRpcClient(new Uri("http://daemon.invalid"), client);
         var count = await new ZanoChainEvidence().CountConfirmationsAsync(
             daemon, RangeTransport.TransactionId, 100, 250, TestContext.Current.CancellationToken);
-        Assert.Equal(confirmations, count);
+        Assert.Equal(confirmations, count?.For(250));
     }
 
     [Theory]
@@ -71,8 +74,8 @@ public class ZanoChainEvidenceTests
         using var client = new HttpClient(new FixedReply(reply.Replace("TX", RangeTransport.TransactionId)));
         var daemon = new JsonRpcClient(new Uri("http://daemon.invalid"), client);
 
-        Assert.Equal(expected, await ZanoChainEvidence.WasBlockReplacedAsync(
-            daemon, RangeTransport.TransactionId, 100, TestContext.Current.CancellationToken));
+        var transactions = await ZanoChainEvidence.GetBlockTransactionsAsync(daemon, 100, TestContext.Current.CancellationToken);
+        Assert.Equal(expected, !transactions?.Contains(RangeTransport.TransactionId));
     }
 
     private sealed class FixedReply(string result) : HttpMessageHandler
