@@ -10,6 +10,7 @@ using BTCPayServer.Plugins.Zano.Payments;
 using BTCPayServer.Plugins.Zano.RPC;
 using BTCPayServer.Plugins.Zano.Services;
 using BTCPayServer.Services.Invoices;
+using BTCPayServer.Services.Notifications;
 using BTCPayServer.Tests;
 
 using Microsoft.Extensions.Hosting;
@@ -82,6 +83,33 @@ public class ZanoClosedInvoiceTests(ITestOutputHelper helper) : ZanoIntegrationT
         });
     }
 
+    // The open invoice was paid in two parts. The first one settled and is lost, the second one
+    // still waits.
+    [Theory]
+    [InlineData("Settled", 60, "SETTLED invoice", "The invoice stays settled", "Settled")]
+    [InlineData("Processing", 60, "PROCESSING invoice", "the invoice can go back to New and expire", "New")]
+    [InlineData("Processing", -1, "PROCESSING invoice", "the invoice can go back to New and expire", "Expired")]
+    public async Task TheLossAlertSaysWhatHappensToTheInvoice(string status, int minutesLeft, string invoiceText, string text, string after)
+    {
+        await using var server = CreateServerTester(newDb: true);
+        var listener = await StartAsync(server);
+        var user = server.NewAccount();
+        await user.GrantAccessAsync();
+        var open = status == "Processing";
+        var saved = Invoice(server, 1, status, 0, anotherOneWaitsForHours: open ? 0 : null, price: open ? 2m : 1m, expires: DateTimeOffset.UtcNow.AddMinutes(minutesLeft));
+        saved.StoreDataId = user.StoreId;
+        await SaveAsync(server, saved);
+        using var client = new HttpClient(new Chain { Pool = { Tx(101) } });
+
+        await PollAsync(server, listener, client, 5);
+
+        await TestUtils.EventuallyAsync(async () => Assert.Equal(after, Assert.Single(await LoadAsync(server, 1)).Status.ToString()));
+        var (alerts, _) = await server.PayTester.GetService<NotificationManager>().GetNotifications(new NotificationsQuery { UserId = user.UserId });
+        var alert = Assert.Single(alerts, a => a.Type == "zano-payment-reconciliation").Body;
+        Assert.Contains(invoiceText, alert);
+        Assert.Contains(text, alert);
+    }
+
     private static async Task PollAsync(ServerTester server, ZanoListener listener, HttpClient client, int polls)
     {
         var group = server.PayTester.GetService<ZanoConfiguration>().GroupByWallet().Single(g => g.CryptoCodes.Contains("ZANO"));
@@ -129,11 +157,20 @@ public class ZanoClosedInvoiceTests(ITestOutputHelper helper) : ZanoIntegrationT
             .ForgetSelection(server.PayTester.GetService<ZanoConfiguration>().GroupByWallet().Single(g => g.CryptoCodes.Contains("ZANO")));
     }
 
-    private static InvoiceData Invoice(ServerTester server, int n, string status, int settledHoursAgo, int? anotherOneWaitsForHours)
+    private static InvoiceData Invoice(ServerTester server, int n, string status, int settledHoursAgo, int? anotherOneWaitsForHours,
+        decimal price = 1m, DateTimeOffset expires = default)
     {
         var handler = (ZanoPaymentMethodHandler)server.PayTester.GetService<PaymentMethodHandlerDictionary>()[Method];
         var settled = DateTimeOffset.UtcNow.AddHours(-settledHoursAgo);
-        var entity = new InvoiceEntity { InvoiceTime = settled.AddHours(-1), Currency = "ZANO", Price = 1m, SpeedPolicy = Client.Models.SpeedPolicy.MediumSpeed };
+        var entity = new InvoiceEntity
+        {
+            InvoiceTime = settled.AddHours(-1),
+            ExpirationTime = expires,
+            MonitoringExpiration = expires.AddDays(1),
+            Currency = "ZANO",
+            Price = price,
+            SpeedPolicy = Client.Models.SpeedPolicy.MediumSpeed
+        };
         entity.AddRate(new("ZANO", "ZANO"), 1m);
         entity.SetPaymentPrompt(Method, new PaymentPrompt
         {

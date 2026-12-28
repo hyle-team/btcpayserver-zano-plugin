@@ -1020,8 +1020,9 @@ namespace BTCPayServer.Plugins.Zano.Services
                         // the last known chain position for the merchant's review.
                         QueueAlertLogged(invoice, details, ZanoPaymentReconciliationNotification.Kind.PaymentLost, payment.Status, now);
                         _logger.LogCritical(
-                            "Zano reconciliation: settled payment lost its transaction (absent from daemon chain+pool and from wallet after {Threshold} checks); payment marked Unaccounted but invoice {InvoiceId} REMAINS {InvoiceStatus} — reconciliation never changes an invoice. Merchant alert queued (episode L{Episode}). pid={Pid} tx={Tx}",
-                            DropDetectionThreshold, invoice.Id, invoice.Status, details.LossEpisode, details.PaymentId, details.TransactionId);
+                            "Zano reconciliation: settled payment lost its transaction (absent from daemon chain+pool and from wallet after {Threshold} checks) and is marked Unaccounted; invoice={InvoiceId} status={InvoiceStatus}. {AfterLoss}. Merchant alert queued (episode L{Episode}). pid={Pid} tx={Tx}",
+                            DropDetectionThreshold, invoice.Id, invoice.Status, ZanoPaymentReconciliationNotification.AfterLoss(invoice.Status.ToString()),
+                            details.LossEpisode, details.PaymentId, details.TransactionId);
                         RefreshReconciliationActive(details, payment.Status, payment.ReceivedTime, now);
                         payment.Details = JToken.FromObject(details, ctx.Handler.Serializer);
                         updated.Add((payment, invoice));
@@ -2365,7 +2366,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                         details.RegressionEpisode++;
                         QueueAlertLogged(invoice, details, ZanoPaymentReconciliationNotification.Kind.ConfirmationsRegressed, status, UtcNow);
                         _logger.LogCritical(
-                            "Zano reconciliation: payment on invoice {InvoiceId} fell below its confirmation policy (reorg?); payment downgraded to Processing but the invoice REMAINS {InvoiceStatus} — reconciliation never changes an invoice. Merchant alert queued (episode {Episode}). tx={Tx} confirmations={Confirmations}",
+                            "Zano reconciliation: the block of a settled payment on invoice {InvoiceId} was replaced (chain reorganization). The payment goes back to Processing, the invoice stays {InvoiceStatus}. Merchant alert queued (episode {Episode}). tx={Tx} confirmations={Confirmations}",
                             invoice.Id, invoice.Status, details.RegressionEpisode, txId, confirmations);
                     }
                 }
