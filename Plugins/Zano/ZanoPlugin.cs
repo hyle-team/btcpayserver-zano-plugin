@@ -221,7 +221,7 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
         if (IsRemotePlainHttp(walletDaemonUri))
         {
             logger.LogWarning(
-                "BTCPAY_{CryptoCode}_WALLET_DAEMON_URI points at {Host} over plain HTTP. The plugin sends no login to the wallet, so whoever can reach this port can spend its coins. Run the wallet on this server or in a private network.",
+                "BTCPAY_{CryptoCode}_WALLET_DAEMON_URI points at {Host} over plain HTTP. The plugin sends no login to the wallet, so whoever can reach this port sees all payments, and can spend the coins unless it is a watch-only wallet. Run the wallet on this server or in a private network.",
                 NativeCryptoCode, walletDaemonUri.Host);
         }
     }
