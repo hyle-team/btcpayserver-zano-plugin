@@ -108,6 +108,7 @@ public class ZanoPluginIntegrationTest(ITestOutputHelper helper) : ZanoIntegrati
         Assert.False(await enabled.IsCheckedAsync());
         await enabled.CheckAsync();
         await s.Page.ClickAsync("#SaveAssetWhitelist");
+        await s.FindAlertMessage(partialText: "Zano asset whitelist updated.");
         await s.Page.Locator("a.nav-link[href$='/zano/ZANO']").ClickAsync();
         Assert.True(await s.Page.IsCheckedAsync("#Enabled"));
     }

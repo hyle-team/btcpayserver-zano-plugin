@@ -22,7 +22,8 @@ namespace BTCPayServer.Plugins.Zano.Services
     {
         private const int MaxRemembered = 10_000;
         private readonly HashSet<string> _done = new(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<string> _attempted = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, long> _attempted = new(StringComparer.OrdinalIgnoreCase);
+        private long _attempts;
         private bool _unfinished = true;
 
         // Nothing is known yet, or receipts are waiting that may lie past the first page.
@@ -30,22 +31,27 @@ namespace BTCPayServer.Plugins.Zano.Services
 
         public bool HasNew(ZanoTransfer transfer) => Receipts(transfer).Any(r => !_done.Contains(r.Id));
 
-        // Receipts to look up, newest first. Ones not tried yet come first, so a few that
-        // cannot be proven on the daemon do not keep the rest from their turn.
+        // Receipts to look up. A pass takes only the first of them, and somebody can send more
+        // than that all the time. So three take turns: the newest and the oldest that were not
+        // tried yet, and the one whose last try is longest ago. New ones are found at once, old
+        // ones before they leave the history window, and those that could not be proven on the
+        // daemon neither wait for ever nor keep the rest from their turn.
+        // transfers: newest first.
         public List<ZanoReceipt> Pending(IEnumerable<ZanoTransfer> transfers, ISet<string> matchedPaymentIds)
         {
             var pending = transfers.SelectMany(Receipts)
                 .Where(r => !matchedPaymentIds.Contains(r.PaymentId) && !_done.Contains(r.Id))
                 .DistinctBy(r => r.Id, StringComparer.OrdinalIgnoreCase)
-                .ToList();
-            if (pending.All(r => _attempted.Contains(r.Id)))
-            {
-                _attempted.Clear();
-            }
-            return pending.OrderBy(r => _attempted.Contains(r.Id)).ToList();
+                .ToLookup(r => _attempted.ContainsKey(r.Id));
+            var untried = pending[false].ToList();
+            var tried = pending[true].OrderBy(r => _attempted[r.Id]).ToList();
+            List<ZanoReceipt>[] inTurn = [untried, Enumerable.Reverse(untried).ToList(), tried];
+            return Enumerable.Range(0, Math.Max(untried.Count, tried.Count))
+                .SelectMany(n => inTurn.Select(receipts => receipts.ElementAtOrDefault(n)))
+                .Where(r => r != null).Distinct().ToList();
         }
 
-        public void Attempted(ZanoReceipt receipt) => _attempted.Add(receipt.Id);
+        public void Attempted(ZanoReceipt receipt) => _attempted[receipt.Id] = ++_attempts;
 
         // It joined a pass that had no time to look it up. It goes first again.
         public void NotReached(string receiptId) => _attempted.Remove(receiptId);
@@ -63,7 +69,10 @@ namespace BTCPayServer.Plugins.Zano.Services
         {
             var present = transfers.SelectMany(Receipts).Select(r => r.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
             _done.IntersectWith(present);
-            _attempted.IntersectWith(present);
+            foreach (var id in _attempted.Keys.Where(id => !present.Contains(id)).ToList())
+            {
+                _attempted.Remove(id);
+            }
         }
 
         private static IEnumerable<ZanoReceipt> Receipts(ZanoTransfer transfer)

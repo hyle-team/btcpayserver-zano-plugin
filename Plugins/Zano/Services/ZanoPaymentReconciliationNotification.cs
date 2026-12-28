@@ -7,8 +7,8 @@ using Microsoft.AspNetCore.Routing;
 
 namespace BTCPayServer.Plugins.Zano.Services
 {
-    // Merchant-facing signal for reconciliation events on a closed invoice. BTCPay has no
-    // path out of Settled, so the invoice keeps its status; without this the
+    // Merchant-facing signal for reconciliation events. BTCPay has no path out of Settled,
+    // so a closed invoice keeps its status; without this the
     // only trace of a vanished payment would be an Unaccounted row (visible only on
     // explicit inspection) and a server log a hosted merchant never sees. Store-scoped
     // dashboard notifications are the channel BTCPay itself uses for "needs a human"
@@ -48,10 +48,10 @@ namespace BTCPayServer.Plugins.Zano.Services
                 vm.Body = n.EventKind switch
                 {
                     Kind.PaymentLost =>
-                        $"Zano payment on {InvoiceState(n).ToUpperInvariant()} invoice {n.InvoiceId} disappeared from the chain and mempool " +
-                        $"(tx {Short(n.TransactionId)}). The invoice stays {InvoiceState(n).ToLowerInvariant()}; review before fulfilling.",
+                        $"Zano payment on {State(n)}invoice {n.InvoiceId} disappeared from the chain and mempool " +
+                        $"(tx {Short(n.TransactionId)}). {AfterLoss(n.InvoiceStatus)}; review before fulfilling.",
                     Kind.ConfirmationsRegressed =>
-                        $"Zano payment on {InvoiceState(n).ToUpperInvariant()} invoice {n.InvoiceId} fell below its confirmation policy " +
+                        $"Zano payment on {State(n)}invoice {n.InvoiceId} fell below its confirmation policy " +
                         $"(tx {Short(n.TransactionId)}, {n.Confirmations} conf) — likely a chain reorganization. Review before fulfilling.",
                     Kind.PaymentRestored when n.BlockHeight > 0 =>
                         $"Previously lost Zano payment on invoice {n.InvoiceId} is back on chain " +
@@ -66,13 +66,23 @@ namespace BTCPayServer.Plugins.Zano.Services
                     new { invoiceId = n.InvoiceId }, _options.RootPath);
             }
 
-            // Rows stored before InvoiceStatus existed were all about settled invoices.
-            private static string InvoiceState(ZanoPaymentReconciliationNotification n)
-                => string.IsNullOrEmpty(n.InvoiceStatus) ? "Settled" : n.InvoiceStatus;
+            // Notifications of earlier versions do not have the status.
+            private static string State(ZanoPaymentReconciliationNotification n)
+                => string.IsNullOrEmpty(n.InvoiceStatus) ? "" : $"{n.InvoiceStatus.ToUpperInvariant()} ";
 
             private static string Short(string tx)
                 => string.IsNullOrEmpty(tx) || tx.Length <= 12 ? tx : tx[..8] + "…" + tx[^4..];
         }
+
+        // What a lost payment means for its invoice. BTCPay only takes back the status of an
+        // open one (InvoiceWatcher), and not when other payments cover it.
+        internal static string AfterLoss(string invoiceStatus) => invoiceStatus switch
+        {
+            null or "" => "A settled invoice stays settled, an open one can go back to New and expire",
+            nameof(Client.Models.InvoiceStatus.New) => "The payment no longer counts, so the invoice can expire",
+            nameof(Client.Models.InvoiceStatus.Processing) => "The payment no longer counts, so the invoice can go back to New and expire",
+            _ => $"The invoice stays {invoiceStatus.ToLowerInvariant()}"
+        };
 
         public string StoreId { get; set; }
         public string InvoiceId { get; set; }

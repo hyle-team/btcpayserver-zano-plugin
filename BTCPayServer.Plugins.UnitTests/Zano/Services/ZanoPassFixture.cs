@@ -163,22 +163,25 @@ internal static class ZanoPassFixture
 
     // Runs real passes; invoices, payment writes and notifications stay in memory. scanned
     // is what core and the reconciliation selection return, Database what a lookup finds.
-    public sealed class PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener> logger, string[] moreAssets, ZanoSpecificBtcPayNetwork[] networks, ZanoRpcProvider provider)
-        : ZanoListener(null, new EventAggregator(new Logs()), provider, Configuration(moreAssets),
+    public sealed class PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener> logger, string[] moreAssets, ZanoSpecificBtcPayNetwork[] networks, ZanoRpcProvider provider, EventAggregator events)
+        : ZanoListener(null, events, provider, Configuration(moreAssets),
             new BTCPayNetworkProvider(networks, new NBXplorerNetworkProvider(ChainName.Regtest), new Logs()), logger,
             new PaymentMethodHandlerDictionary(networks.Select(network => new ZanoPaymentMethodHandler(network, provider, null))), null, null)
     {
         public PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener>? logger = null, params string[] moreAssets)
             : this(rpc, scanned, logger ?? new CapturingLogger(), moreAssets,
                 moreAssets.Prepend("ZANO").Select(code => new ZanoSpecificBtcPayNetwork { CryptoCode = code, Divisibility = 12, AssetId = AssetId(code), IsNative = code == "ZANO" }).ToArray(),
-                Rpc(rpc, moreAssets))
+                Rpc(rpc, moreAssets), new(new Logs()))
         {
         }
+
+        public EventAggregator Events { get; } = events;
 
         public List<PaymentEntity> Updated { get; } = [];
         public List<(INotificationScope Scope, BaseNotification Notification)> Sent { get; } = [];
         public int FailSends { get; set; }
         public int FailUpdates { get; set; }
+        public Action? AfterSend { get; set; }
         public FakeRpc Endpoints { get; } = rpc;
         public InvoiceEntity[] Scanned { get; set; } = scanned;
 
@@ -272,6 +275,7 @@ internal static class ZanoPassFixture
                 throw new InvalidOperationException("store unavailable");
             }
             Sent.Add((scope, notification));
+            AfterSend?.Invoke();
             return Task.CompletedTask;
         }
     }
