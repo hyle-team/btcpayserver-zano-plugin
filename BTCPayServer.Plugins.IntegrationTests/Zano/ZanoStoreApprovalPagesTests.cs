@@ -4,6 +4,8 @@ using BTCPayServer.Plugins.Zano.Payments;
 using BTCPayServer.Services.Invoices;
 using BTCPayServer.Tests;
 
+using Microsoft.Playwright;
+
 using Xunit;
 
 namespace BTCPayServer.Plugins.IntegrationTests.Zano;
@@ -51,6 +53,32 @@ public class ZanoStoreApprovalPagesTests(ITestOutputHelper helper) : ZanoIntegra
 
         await IntegrationTestUtils.SetSharedWalletAccessAsync(s, approved: false);
         await AssertDotAsync(s, "ZANO", "pending", "Not approved");
+    }
+
+    [Fact]
+    public async Task AnAdminWhoIsNoMemberFindsTheApprovalInTheMenu()
+    {
+        await using var s = CreatePlaywrightTester(newDb: true);
+        await s.StartAsync();
+        var entry = s.Page.Locator("a.nav-link[href$='/zano/assets']");
+        var admin = await s.RegisterNewUser(true);
+        await s.CreateNewStore();
+        Assert.Equal(1, await entry.CountAsync()); // a member finds it under "Wallets"
+        await s.Logout();
+
+        await s.GoToRegister();
+        await s.RegisterNewUser();
+        await s.CreateNewStore();
+        Assert.Equal(0, await entry.CountAsync()); // a store owner without admin rights cannot approve
+        await s.Logout();
+
+        await s.LogIn(admin);
+        await s.Page.Locator("#menu-item-Account").WaitForAsync();
+        await s.GoToUrl($"/stores/{s.StoreId}/index");
+        await entry.ClickAsync();
+        await s.Page.ClickAsync("#ZanoWalletAccess");
+        await Assertions.Expect(s.Page.Locator("#ZanoWalletAccess")).ToHaveTextAsync("Revoke shared wallet access");
+        Assert.EndsWith($"/stores/{s.StoreId}/zano/assets", s.Page.Url);
     }
 
     // The state that a version without approvals leaves behind.

@@ -106,6 +106,7 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
         services.AddSingleton<INotificationHandler, ZanoPaymentReconciliationNotification.Handler>();
 
         services.AddUIExtension("store-wallets-nav", "/Views/Zano/StoreWalletsNavZanoExtension.cshtml");
+        services.AddUIExtension("store-nav", "/Views/Zano/StoreNavZanoExtension.cshtml");
         services.AddUIExtension("store-invoices-payments", "/Views/Zano/ViewZanoPaymentData.cshtml");
         services.AddSingleton<ISyncSummaryProvider, ZanoSyncSummaryProvider>();
     }

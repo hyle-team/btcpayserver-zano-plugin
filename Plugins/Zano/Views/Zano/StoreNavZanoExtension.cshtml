@@ -1,0 +1,19 @@
+@using BTCPayServer.Abstractions.Contracts
+@using BTCPayServer.Plugins.Wallets
+@using BTCPayServer.Plugins.Zano.Configuration
+@using BTCPayServer.Plugins.Zano.Controllers
+@inject ZanoConfiguration ZanoConfiguration
+@inject IScopeProvider ScopeProvider
+
+@if (User.IsInRole(Roles.ServerAdmin) && ZanoConfiguration.ZanoConfigurationItems.Any())
+{
+    var active = ViewContext.RouteData.Values["action"] as string == nameof(UIZanoStoreController.StoreZanoAssets);
+    @* A server admin can approve a store without being a member of it. For such an admin BTCPay Server
+       hides the block "Wallets", and with it the entries of StoreWalletsNavZanoExtension. *@
+    <li class="nav-item" not-permission="@WalletPolicies.CanViewWallet">
+        <a class="nav-link @(active ? "active" : "")" asp-controller="UIZanoStore" asp-action="StoreZanoAssets" asp-route-storeId="@ScopeProvider.GetCurrentStoreId()">
+            <vc:icon symbol="wallet-wallet" />
+            <span>Zano assets</span>
+        </a>
+    </li>
+}
