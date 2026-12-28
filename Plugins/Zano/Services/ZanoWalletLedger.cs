@@ -1,0 +1,182 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+
+using BTCPayServer.Plugins.Zano.RPC;
+using BTCPayServer.Plugins.Zano.RPC.Models;
+
+namespace BTCPayServer.Plugins.Zano.Services
+{
+    internal enum ZanoWalletAnswer
+    {
+        // Nothing is decided yet: no answer, the wallet has not read this block, or it has the
+        // payment in another block. Changes nothing and is asked again.
+        Open,
+
+        // The wallet has the payment in this block, with at least the recorded amount.
+        Counted,
+
+        // The wallet has read this block and counts less than that, or nothing.
+        NotCounted
+    }
+
+    // What the shop's wallet says about payments that are in a block. Read once per poll, for
+    // all payments that need it.
+    //
+    // The daemon proves that a transaction is in a block. Whether the shop can spend what came
+    // with it, only the wallet knows. It leaves out an output when an earlier one has the same
+    // key, because only one of the two can ever be spent, and an auditable wallet leaves out
+    // outputs that are not marked as "no mixing". It decides that when it reads the block. While
+    // a transaction waits in the pool, the wallet lists it with everything in it.
+    internal sealed class ZanoWalletLedger
+    {
+        internal const int MaxPaymentIdsPerCall = 500;
+
+        // A block with this many blocks on top of it is not replaced any more.
+        internal const int SafeDepth = 10;
+
+        private readonly HashSet<string> _asked;
+        private readonly ILookup<string, Payment> _payments;
+        private readonly Dictionary<string, ZanoTransfer> _mined = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _waiting = new(StringComparer.OrdinalIgnoreCase);
+
+        // payments: the wallet's answer about these payment IDs. wallet has to be read before
+        // them, then they include everything up to its height. rows: the history, read before both.
+        public ZanoWalletLedger(GetWalletInfoResponse wallet, IEnumerable<string> paymentIds, IEnumerable<Payment> payments, IEnumerable<ZanoTransfer> rows)
+        {
+            _asked = paymentIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            Height = wallet.CurrentHeight;
+            WatchOnly = wallet.IsWatchOnly;
+            Address = wallet.Address;
+            _payments = payments.Where(p => p.BlockHeight > 0).ToLookup(p => Key(p.TxHash, p.PaymentId), StringComparer.OrdinalIgnoreCase);
+            foreach (var row in rows.Where(r => !string.IsNullOrEmpty(r.TxHash)))
+            {
+                if (row.Height > 0)
+                {
+                    _mined[row.TxHash] = row;
+                }
+                else
+                {
+                    _waiting.Add(row.TxHash);
+                }
+            }
+        }
+
+        // The last block that the wallet has read.
+        public long Height { get; }
+        public bool WatchOnly { get; }
+        public string Address { get; }
+
+        // Only for a watch-only wallet. Null until they are read (see NeedsOutputs).
+        public ZanoWalletOutputs Outputs { get; set; }
+
+        // They cannot be read at all. Then the wallet's list alone decides.
+        public bool WithoutOutputs { get; set; }
+
+        // A payment ID is hex. The wallet refuses the whole list for one that is not.
+        public static bool IsPaymentId(string paymentId)
+            => !string.IsNullOrEmpty(paymentId) && paymentId.All(char.IsAsciiHexDigit);
+
+        public static async Task<ZanoWalletLedger> ReadAsync(
+            JsonRpcClient walletRpcClient, IEnumerable<string> paymentIds, IEnumerable<ZanoTransfer> rows, CancellationToken cancellationToken)
+        {
+            var wallet = await walletRpcClient.SendCommandAsync<JsonRpcClient.NoRequestModel, GetWalletInfoResponse>(
+                "get_wallet_info", JsonRpcClient.NoRequestModel.Instance, cancellationToken);
+            var asked = paymentIds.Where(IsPaymentId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var payments = new List<Payment>();
+            foreach (var ids in asked.Chunk(MaxPaymentIdsPerCall))
+            {
+                var response = await walletRpcClient.SendCommandAsync<GetBulkPaymentsRequest, GetBulkPaymentsResponse>(
+                    "get_bulk_payments",
+                    new GetBulkPaymentsRequest { PaymentIds = [.. ids], AllowLockedTransactions = true },
+                    cancellationToken);
+                if (wallet is null || response is null)
+                {
+                    throw new InvalidOperationException("The wallet gave no result.");
+                }
+                // The wallet leaves out an empty list.
+                payments.AddRange(response.Payments ?? []);
+            }
+            return new ZanoWalletLedger(wallet, asked, payments, rows);
+        }
+
+        // blockHeight is where the daemon has the transaction, amount what BTCPay recorded, in
+        // atomic units. Counted is what the wallet counts of it.
+        public (ZanoWalletAnswer Answer, decimal Counted) Ask(string transactionId, string paymentId, string assetId, decimal amount, long blockHeight)
+        {
+            if (blockHeight <= 0 || !_asked.Contains(paymentId))
+            {
+                return (ZanoWalletAnswer.Open, 0);
+            }
+            var listed = _payments[Key(transactionId, paymentId)].ToList();
+            if (listed.Count == 0)
+            {
+                // The wallet drops a waiting payment when it reads its block. One that still waits
+                // was in no block that the wallet read: it has not followed a reorganization yet.
+                var hasReadBlock = Height >= blockHeight && (!_waiting.Contains(transactionId) || Height >= blockHeight + SafeDepth);
+                return (hasReadBlock ? ZanoWalletAnswer.NotCounted : ZanoWalletAnswer.Open, 0);
+            }
+            // In another block: the wallet or the daemon has not followed a reorganization yet.
+            var counted = listed.Where(p => p.BlockHeight == blockHeight).Select(p => AmountOf(p, assetId)).Max();
+            if (counted is null || (WatchOnly && Outputs is null && !WithoutOutputs))
+            {
+                return (ZanoWalletAnswer.Open, 0);
+            }
+            var spendable = Math.Max(0, counted.Value - (Outputs?.RepeatedAmount(transactionId, assetId) ?? 0));
+            return (spendable >= amount ? ZanoWalletAnswer.Counted : ZanoWalletAnswer.NotCounted, spendable);
+        }
+
+        // The block in which the wallet has a payment.
+        public long? ListedAt(string transactionId, string paymentId)
+            => _payments[Key(transactionId, paymentId)].Select(p => (long?)p.BlockHeight).Max();
+
+        // Whether the wallet counts a payment now, in whatever block, that it did not count
+        // before. A watch-only wallet has to show its outputs for that.
+        public bool CountsNow(string transactionId, string paymentId, string assetId, decimal amount)
+            => (!WatchOnly || Outputs != null) && ListedAt(transactionId, paymentId) is { } height
+               && Ask(transactionId, paymentId, assetId, amount, height).Answer == ZanoWalletAnswer.Counted;
+
+        // Whether an address certainly belongs to another wallet than this one.
+        //
+        // An address is base58, 11 characters for 8 bytes: a prefix of 2 or 3 bytes, the two
+        // public keys of the wallet (64 bytes), then the payment ID or nothing. The prefixes of a
+        // wallet's own address and of its integrated ones have the same length. So between the
+        // first 11 characters and the end of the keys, both have the same text.
+        public bool IsAddressOfAnotherWallet(string address)
+        {
+            const int start = 11, end = 88;
+            return address?.Length >= end && Address?.Length >= end && !address.AsSpan(start..end).SequenceEqual(Address.AsSpan(start..end));
+        }
+
+        // Whether the outputs decide about a payment that the wallet lists with this many confirmations.
+        public bool NeedsOutputs(string transactionId, string paymentId, long confirmations)
+            => WatchOnly && _payments[Key(transactionId, paymentId)].Any(p => Height - p.BlockHeight + 1 >= confirmations);
+
+        private decimal? AmountOf(Payment payment, string assetId)
+        {
+            if (string.Equals(assetId, ZanoAssets.NativeAssetId, StringComparison.OrdinalIgnoreCase))
+            {
+                return payment.Amount;
+            }
+            if (payment.PaymentSubtransfers is { Count: > 0 } subtransfers)
+            {
+                return subtransfers.Where(s => IsAsset(s.AssetId)).Sum(s => s.Amount);
+            }
+            // A wallet before 2.2.2.513 does not say how much of an asset came in. The row in
+            // its history does, once it is in the same block.
+            return _mined.TryGetValue(payment.TxHash, out var row) && row.Height == payment.BlockHeight
+                ? (row.SubtransfersByPid ?? [])
+                    .Where(g => string.Equals(g.PaymentId, payment.PaymentId, StringComparison.OrdinalIgnoreCase))
+                    .SelectMany(g => g.Subtransfers ?? [])
+                    .Where(s => s.IsIncome && IsAsset(s.AssetId))
+                    .Sum(s => s.Amount)
+                : null;
+
+            bool IsAsset(string other) => string.Equals(other, assetId, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string Key(string transactionId, string paymentId) => $"{transactionId}#{paymentId}";
+    }
+}

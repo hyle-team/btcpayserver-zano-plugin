@@ -9,6 +9,7 @@ using BTCPayServer.Plugins.Zano;
 using BTCPayServer.Plugins.Zano.Configuration;
 using BTCPayServer.Plugins.Zano.Payments;
 using BTCPayServer.Plugins.Zano.RPC;
+using BTCPayServer.Plugins.Zano.RPC.Models;
 using BTCPayServer.Plugins.Zano.Services;
 using BTCPayServer.Services.Invoices;
 using BTCPayServer.Tests;
@@ -24,8 +25,10 @@ namespace BTCPayServer.Plugins.IntegrationTests.Zano;
 
 public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoIntegrationTestBase(helper)
 {
+    // The wallet's history does not reach the payment. The daemon shows how deep it is, and it
+    // settles once the wallet finds it by its payment ID.
     [Fact]
-    public async Task RecordedPaymentOutsideHistorySettlesFromFreshPlacementDespiteCachedPositive()
+    public async Task RecordedPaymentOutsideHistorySettlesOnceTheWalletFindsItByPaymentId()
     {
         await using var s = CreatePlaywrightTester(newDb: true);
         var state = await PrepareAsync(s);
@@ -38,15 +41,21 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
         var updates = new List<string>();
         using var subscription = s.Server.PayTester.GetService<EventAggregator>().Subscribe<InvoiceNeedUpdateEvent>(e => updates.Add(e.InvoiceId));
         await state.Listener.UpdateAllPaymentStatesForWalletGroupAsync(group, TestContext.Current.CancellationToken);
-        Assert.Equal(20, fixture.Wallet.Pages);
-        Assert.Equal(2, fixture.Daemon.Probes);
+        var waiting = Assert.Single((await s.Server.PayTester.InvoiceRepository.GetInvoice(state.Invoice.Id)).GetPayments(false));
+        var details = state.Handler.ParsePaymentDetails(waiting.Details);
+        Assert.Equal((PaymentStatus.Processing, 10L), (waiting.Status, details.ConfirmationCount));
+
+        fixture.Wallet.OutsideHistory = [Receipt(details.TransactionId, details.PaymentId, state.Height - 10, details.AssetId, 1_000_000_000_000m)];
+        await state.Listener.UpdateAllPaymentStatesForWalletGroupAsync(group, TestContext.Current.CancellationToken);
+        Assert.Equal(30, fixture.Wallet.Pages);
+        Assert.Equal(3, fixture.Daemon.Probes);
         var after = await s.Server.PayTester.InvoiceRepository.GetInvoice(state.Invoice.Id);
         var payment = Assert.Single(after.GetPayments(false));
-        var details = state.Handler.ParsePaymentDetails(payment.Details);
+        details = state.Handler.ParsePaymentDetails(payment.Details);
         Assert.Equal(PaymentStatus.Settled, payment.Status);
         Assert.Equal(1m, payment.Value);
         Assert.Equal(state.Invoice.GetPaymentPrompt(state.Handler.PaymentMethodId).Destination, payment.Destination);
-        Assert.Equal(state.Height - 10, details.BlockHeight);
+        Assert.Equal((state.Height - 10, state.Height - 10), (details.BlockHeight, details.WalletHeight));
         Assert.Equal(10, details.ConfirmationCount);
         Assert.NotNull(details.SettledAt);
         Assert.Equal(0, details.MissingPollCount);
@@ -72,6 +81,8 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
         var state = await PrepareAsync(s);
         var before = Assert.Single(state.Invoice.GetPayments(false));
         using var fixture = new ProbeFixture(state.Rpc, state.Height, reply);
+        var recorded = state.Handler.ParsePaymentDetails(before.Details);
+        fixture.Wallet.OutsideHistory = [Receipt(recorded.TransactionId, recorded.PaymentId, state.Height - 10, recorded.AssetId, 1_000_000_000_000m)];
 
         await state.Listener.UpdateAllPaymentStatesForWalletGroupAsync(Group(s), TestContext.Current.CancellationToken);
 
@@ -172,6 +183,7 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
         var state = await PrepareAsync(s, lockKind);
         var before = state.Handler.ParsePaymentDetails(Assert.Single(state.Invoice.GetPayments(false)).Details);
         using var fixture = new ProbeFixture(state.Rpc, state.Height, Confirmed(state.Height));
+        fixture.Wallet.OutsideHistory = [Receipt(before.TransactionId, before.PaymentId, state.Height - 10, before.AssetId, 1_000_000_000_000m)];
 
         await state.Listener.UpdateAllPaymentStatesForWalletGroupAsync(Group(s), TestContext.Current.CancellationToken);
 
@@ -266,18 +278,25 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
         var invoice = await s.Server.PayTester.InvoiceRepository.GetInvoice(id);
         var handler = (ZanoPaymentMethodHandler)s.Server.PayTester.GetService<PaymentMethodHandlerDictionary>()[PaymentTypes.CHAIN.GetPaymentMethodId("ZANO")];
         var paymentId = handler.ParsePaymentPromptDetails(invoice.GetPaymentPrompt(handler.PaymentMethodId).Details).PaymentId;
+        var tx = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
         var lockTime = lockKind switch
         {
             1 => height + 20,
             2 => DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),
             _ => settledDepth > 0 ? height - 1 : 0
         };
-        await listener.HandlePaymentData("ZANO", 1_000_000_000_000m, paymentId, (Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N")),
-            settledDepth, height - settledDepth, lockTime, ZanoAssets.NativeAssetId, invoice, [], TestContext.Current.CancellationToken);
+        await listener.HandlePaymentData("ZANO", 1_000_000_000_000m, paymentId, tx,
+            settledDepth, height - settledDepth, lockTime, ZanoAssets.NativeAssetId, invoice, WalletCounts(tx, paymentId, height - settledDepth, 1_000_000_000_000m),
+            [], TestContext.Current.CancellationToken);
         invoice = await s.Server.PayTester.InvoiceRepository.GetInvoice(id);
         Assert.Equal(settledDepth > 0 ? PaymentStatus.Settled : PaymentStatus.Processing, Assert.Single(invoice.GetPayments(false)).Status);
         return (listener, invoice, handler, rpc, height);
     }
+
+    // The answer of a wallet that has a payment in this block.
+    internal static ZanoWalletCheck WalletCounts(string tx, string paymentId, long blockHeight, decimal amount) =>
+        new(new ZanoWalletLedger(new GetWalletInfoResponse { CurrentHeight = blockHeight }, [paymentId],
+            [new Payment { TxHash = tx, PaymentId = paymentId, BlockHeight = blockHeight, Amount = amount }], []), new ZanoWalletMemory(), false);
 
     internal sealed class ProbeFixture : IDisposable
     {
@@ -287,7 +306,7 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
         private readonly JsonRpcClient _daemon;
         private readonly HttpClient _walletClient;
         private readonly HttpClient _daemonClient;
-        public HistoryTransport Wallet { get; } = new();
+        public HistoryTransport Wallet { get; }
         public DaemonTransport Daemon { get; }
 
         public ProbeFixture(ZanoRpcProvider rpc, long height, string reply, string cryptoCode = "ZANO")
@@ -296,6 +315,7 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
             _cryptoCode = cryptoCode;
             _wallet = rpc.WalletRpcClients[cryptoCode];
             _daemon = rpc.DaemonRpcClients[cryptoCode];
+            Wallet = new HistoryTransport(height);
             Daemon = new DaemonTransport(height, reply);
             _walletClient = new HttpClient(Wallet);
             _daemonClient = new HttpClient(Daemon);
@@ -382,7 +402,7 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
         }
     }
 
-    internal sealed class HistoryTransport : HttpMessageHandler
+    internal sealed class HistoryTransport(long size) : HttpMessageHandler
     {
         public int Pages { get; private set; }
 
@@ -391,6 +411,9 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
 
         // Transfers that wait for a block: on top of the first page and without an index.
         public object[] Waiting { get; set; } = [];
+
+        // Transfers in a block that are older than the pages of the history.
+        public object[] OutsideHistory { get; set; } = [];
         public Dictionary<string, string> Addresses { get; } = [];
         public int AddressLookups { get; private set; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -405,6 +428,26 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
                     Content = new StringContent(new JObject { ["result"] = new JObject { ["integrated_address"] = address } }.ToString(), Encoding.UTF8, "application/json")
                 };
             }
+            if (payload.Value<string>("method") == "get_wallet_info")
+            {
+                return Json(new JObject { ["current_height"] = size - 1 });
+            }
+            if (payload.Value<string>("method") == "get_bulk_payments")
+            {
+                var ids = payload["params"]!["payment_ids"]!.Values<string>().ToHashSet();
+                var payments = JArray.FromObject((Receipts ?? []).Concat(OutsideHistory)).SelectMany(row => row["subtransfers_by_pid"]!
+                    .Where(received => ids.Contains(received.Value<string>("payment_id")))
+                    .Select(received => new JObject
+                    {
+                        ["tx_hash"] = row["tx_hash"],
+                        ["payment_id"] = received["payment_id"],
+                        ["block_height"] = row["height"],
+                        ["amount"] = received["subtransfers"]!.Where(IsNative).Sum(s => s.Value<decimal>("amount")),
+                        ["payment_subtransfers"] = new JArray(received["subtransfers"]!.Where(s => !IsNative(s))
+                            .Select(s => new JObject { ["asset_id"] = s["asset_id"], ["amount"] = s["amount"] }))
+                    }));
+                return Json(new JObject { ["payments"] = new JArray(payments) });
+            }
             Assert.Equal("get_recent_txs_and_info2", payload.Value<string>("method"));
             var offset = payload["params"]!["offset"]!.Value<int>();
             Pages++;
@@ -416,10 +459,14 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
                 ["total_transfers"] = Receipts?.Length ?? 1_000_000,
                 ["last_item_index"] = Math.Max(0, offset + history.Length - 1)
             };
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(new JObject { ["result"] = result }.ToString(), Encoding.UTF8, "application/json")
-            };
+            return Json(result);
+
+            static bool IsNative(JToken subtransfer) => subtransfer.Value<string>("asset_id") == ZanoAssets.NativeAssetId;
         }
+
+        private static HttpResponseMessage Json(JObject result) => new(HttpStatusCode.OK)
+        {
+            Content = new StringContent(new JObject { ["result"] = result }.ToString(), Encoding.UTF8, "application/json")
+        };
     }
 }

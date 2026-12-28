@@ -1,6 +1,8 @@
 using BTCPayServer.Abstractions.Contracts;
 using BTCPayServer.Configuration;
 using BTCPayServer.Controllers;
+using BTCPayServer.Plugins.Zano.Payments;
+using BTCPayServer.Services.Invoices;
 using BTCPayServer.Services.Notifications;
 
 using Microsoft.AspNetCore.Routing;
@@ -21,8 +23,20 @@ namespace BTCPayServer.Plugins.Zano.Services
         {
             PaymentLost,
             ConfirmationsRegressed,
-            PaymentRestored
+            PaymentRestored,
+            NotCounted,
+            CountedLater
         }
+
+        // Why the wallet does not count a payment, where the plugin can tell.
+        public enum Reason
+        {
+            SameKey,
+            OtherWallet
+        }
+
+        internal static Reason? ReasonOf(ZanoNotCounted notCounted)
+            => System.Enum.TryParse<Reason>(notCounted?.Reason, out var reason) ? reason : null;
 
         internal class Handler : NotificationHandler<ZanoPaymentReconciliationNotification>
         {
@@ -45,7 +59,14 @@ namespace BTCPayServer.Plugins.Zano.Services
                 vm.Identifier = n.Identifier;
                 vm.Type = n.NotificationType;
                 vm.StoreId = n.StoreId;
-                vm.Body = n.EventKind switch
+                vm.Body = TextOf(n);
+                vm.ActionLink = _linkGenerator.GetPathByAction(
+                    nameof(UIInvoiceController.Invoice), "UIInvoice",
+                    new { invoiceId = n.InvoiceId }, _options.RootPath);
+            }
+
+            internal static string TextOf(ZanoPaymentReconciliationNotification n)
+                => n.EventKind switch
                 {
                     Kind.PaymentLost =>
                         $"Zano payment on {InvoiceState(n).ToUpperInvariant()} invoice {n.InvoiceId} disappeared from the chain and mempool " +
@@ -59,12 +80,31 @@ namespace BTCPayServer.Plugins.Zano.Services
                     Kind.PaymentRestored =>
                         $"Previously lost Zano payment on invoice {n.InvoiceId} reappeared in the mempool " +
                         $"(tx {Short(n.TransactionId)}, unconfirmed) and is back in accounting as {n.RestoredStatus}.",
+                    Kind.NotCounted =>
+                        NotCountedText($"of {n.Amount} on invoice {n.InvoiceId} (tx {Short(n.TransactionId)})", n.Counted, n.NotCountedReason,
+                            $" The invoice is {InvoiceState(n)}, the payment {n.RestoredStatus}."),
+                    Kind.CountedLater =>
+                        $"The connected wallet now counts the Zano payment on invoice {n.InvoiceId} (tx {Short(n.TransactionId)}, height {n.BlockHeight}, {n.Confirmations} conf). The payment is {n.RestoredStatus}.",
                     _ => $"Zano reconciliation event on invoice {n.InvoiceId}."
                 };
-                vm.ActionLink = _linkGenerator.GetPathByAction(
-                    nameof(UIInvoiceController.Invoice), "UIInvoice",
-                    new { invoiceId = n.InvoiceId }, _options.RootPath);
-            }
+
+            private static string NotCountedText(string payment, string counted, Reason? reason, string status)
+                => reason switch
+                {
+                    Reason.OtherWallet =>
+                        $"The Zano payment {payment} went to another wallet than the one that is connected now, so it cannot be confirmed.{status} " +
+                        "Connect the wallet that was connected when the invoice was created. The payment then settles by itself.",
+                    Reason.SameKey =>
+                        $"The Zano payment {payment} has the same key as an earlier one. Only one of the two can be spent, and a watch-only wallet shows both.{status} " +
+                        "Do not hand over goods for it before you have checked the balance in the wallet that can spend.",
+                    _ when counted != null =>
+                        $"The connected wallet counts only {counted} of the Zano payment {payment}.{status} " +
+                        "Do not hand over goods for it before you have looked at this transaction in the wallet.",
+                    _ =>
+                        $"The connected wallet does not count the Zano payment {payment}, although it is in a block.{status} " +
+                        "Do not hand over goods for it before you have looked at this transaction in the wallet. An ordinary reason is that the wallet was exchanged or restored recently: " +
+                        "then connect the one that received the payment. As soon as the wallet counts the payment, it settles by itself."
+                };
 
             // Rows stored before InvoiceStatus existed were all about settled invoices.
             private static string InvoiceState(ZanoPaymentReconciliationNotification n)
@@ -82,6 +122,11 @@ namespace BTCPayServer.Plugins.Zano.Services
         public string RestoredStatus { get; set; }
         public string InvoiceStatus { get; set; }
         public Kind EventKind { get; set; }
+
+        // For NotCounted: the recorded amount, and what the wallet counts of it (null: nothing).
+        public string Amount { get; set; }
+        public string Counted { get; set; }
+        public Reason? NotCountedReason { get; set; }
 
         // Distinguishes EPISODES of the same kind for the same payment (e.g. lost,
         // restored, lost again). Set from the persisted episode counters in the

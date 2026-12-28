@@ -370,6 +370,7 @@ public class ZanoReorganizationTests
         prompt.Details["invoiceSettledConfirmationThreshold"] = required;
         invoice.SetPaymentPrompt(method, prompt);
         SetDetail(invoice, "blockHeight", block);
+        SetDetail(invoice, "walletHeight", block);
         SetDetail(invoice, "confirmationCount", required);
         SetDetail(invoice, "invoiceSettledConfirmationThreshold", required);
         return (new PassListener(new FakeRpc { WalletReceipts = [Receipt(1, height: block)] }, [invoice]), invoice);

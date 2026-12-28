@@ -45,6 +45,16 @@ namespace BTCPayServer.Plugins.Zano.Utils
             return atomicUnits / divisor;
         }
 
+        // The way back, just as wide.
+        public static decimal ToAtomic(decimal amount, int decimals)
+        {
+            for (var i = 0; i < decimals; i++)
+            {
+                amount *= 10m;
+            }
+            return amount;
+        }
+
         public static long Convert(decimal zano, int decimals)
         {
             if (decimals < 0)

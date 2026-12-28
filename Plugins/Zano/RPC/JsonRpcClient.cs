@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
@@ -10,6 +11,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using Newtonsoft.Json.Serialization;
 
 namespace BTCPayServer.Plugins.Zano.RPC
@@ -41,7 +43,9 @@ namespace BTCPayServer.Plugins.Zano.RPC
             "getblockheaderbyheight",
             "get_blocks_details",
             // Targeted wallet lookup by payment id — same point-query profile.
-            "get_bulk_payments"
+            "get_bulk_payments",
+            // Can be long, but the wallet answers nothing else meanwhile.
+            "get_outputs"
         };
 
         private static readonly HashSet<string> SlowMethods = new(StringComparer.OrdinalIgnoreCase)
@@ -124,13 +128,49 @@ namespace BTCPayServer.Plugins.Zano.RPC
             }
         }
 
-        private async Task<TResponse> SendCommandOnceAsync<TRequest, TResponse>(string method, TRequest data,
-            CancellationToken cts)
+        // For an answer that can be very long. read gets the reader at the value of "result" and
+        // consumes it, so the answer is never in memory as a whole. Not retried.
+        internal async Task<TResult> ReadCommandAsync<TRequest, TResult>(string method, TRequest data,
+            Func<JsonReader, CancellationToken, Task<TResult>> read, CancellationToken cts = default)
         {
-            var jsonSerializer = new JsonSerializerSettings
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cts);
+            timeoutCts.CancelAfter(TimeoutFor(method));
+            var token = timeoutCts.Token;
+            using var httpRequest = CreateRequest(method, data, SerializerSettings());
+            using var response = await _httpClient.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, token);
+            response.EnsureSuccessStatusCode();
+            using var reader = new JsonTextReader(new StreamReader(await response.Content.ReadAsStreamAsync(token)))
             {
-                ContractResolver = new CamelCasePropertyNamesContractResolver()
+                DateParseHandling = DateParseHandling.None
             };
+            TResult result = default;
+            var answered = false;
+            await reader.ReadAsync(token);
+            while (await reader.ReadAsync(token) && reader.TokenType == JsonToken.PropertyName)
+            {
+                var name = (string)reader.Value;
+                await reader.ReadAsync(token);
+                if (name == "error" && reader.TokenType == JsonToken.StartObject)
+                {
+                    throw new JsonRpcApiException { Error = (await JToken.LoadAsync(reader, token)).ToObject<JsonRpcResultError>() };
+                }
+                if (name == "result")
+                {
+                    result = await read(reader, token);
+                    answered = true;
+                }
+                else
+                {
+                    await reader.SkipAsync(token);
+                }
+            }
+            return answered ? result : throw new JsonException($"No result in the JSON-RPC response from method={method}");
+        }
+
+        private static JsonSerializerSettings SerializerSettings() => new() { ContractResolver = new CamelCasePropertyNamesContractResolver() };
+
+        private HttpRequestMessage CreateRequest<TRequest>(string method, TRequest data, JsonSerializerSettings jsonSerializer)
+        {
             var httpRequest = new HttpRequestMessage()
             {
                 Method = HttpMethod.Post,
@@ -141,6 +181,14 @@ namespace BTCPayServer.Plugins.Zano.RPC
             };
             httpRequest.Headers.Accept.Clear();
             httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            return httpRequest;
+        }
+
+        private async Task<TResponse> SendCommandOnceAsync<TRequest, TResponse>(string method, TRequest data,
+            CancellationToken cts)
+        {
+            var jsonSerializer = SerializerSettings();
+            var httpRequest = CreateRequest(method, data, jsonSerializer);
 
             HttpResponseMessage rawResult = await _httpClient.SendAsync(httpRequest, cts);
             rawResult.EnsureSuccessStatusCode();

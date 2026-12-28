@@ -1,0 +1,108 @@
+using System.Net;
+
+using BTCPayServer.Plugins.Zano;
+using BTCPayServer.Plugins.Zano.RPC;
+using BTCPayServer.Plugins.Zano.Services;
+
+using Newtonsoft.Json;
+
+using Xunit;
+
+using static BTCPayServer.Plugins.UnitTests.Zano.Services.ZanoPassFixture;
+
+namespace BTCPayServer.Plugins.UnitTests.Zano.Services;
+
+// A watch-only wallet lists two outputs with one key as if both could be spent.
+public class ZanoWalletOutputsTests
+{
+    private const string Zano = ZanoAssets.NativeAssetId;
+
+    // The fields and the format of a real answer (wallet 2.2.3.608).
+    private static string Output(long id, int key, int tx, string amount = "5", string asset = Zano, bool spent = false) => $$"""
+        {
+              "amount": {{amount}}, "asset_id": "{{asset}}", "block_height": 1159, "block_timestamp": 1798468011, "flags": 0,
+              "global_index": 4711, "key_image": "{{new string('0', 64)}}", "native_coin": {{(asset == Zano ? "true" : "false")}}, "out_id": {{id}},
+              "pub_key": "{{key:x64}}", "spendable": true, "spent": {{(spent ? "true" : "false")}}, "spent_height": 0, "tx_id": "{{Tx(tx)}}", "tx_out_index": 0
+            }
+        """;
+
+    private static string Answer(params string[] outputs) => $$"""{ "id": 0, "jsonrpc": "2.0", "result": { "outputs": [{{string.Join(",", outputs)}}] } }""";
+
+    private static Task<ZanoWalletOutputs> ReadAsync(string answer)
+        => ZanoWalletOutputs.ReadAsync(new JsonRpcClient(new Uri("http://wallet.invalid/"), new HttpClient(new Canned(answer))), TestContext.Current.CancellationToken);
+
+    [Fact]
+    public async Task OnlyTheLaterOfTwoOutputsWithOneKeyIsRepeated()
+    {
+        var outputs = await ReadAsync(Answer(Output(0, key: 1, tx: 1), Output(1, key: 2, tx: 2, "7"), Output(2, key: 1, tx: 3, "9"), Output(3, key: 3, tx: 3, "11")));
+
+        Assert.Equal([0m, 0m, 9m], new[] { 1, 2, 3 }.Select(tx => outputs.RepeatedAmount(Tx(tx), Zano)));
+        Assert.Equal((4, 0L), (outputs.Count, outputs.Removed));
+    }
+
+    [Fact]
+    public async Task TheFirstOneMayBeSpentOrOfAnotherAsset()
+    {
+        var outputs = await ReadAsync(Answer(Output(0, key: 1, tx: 1, spent: true), Output(1, key: 2, tx: 2, asset: OtherAsset), Output(2, key: 1, tx: 3), Output(3, key: 2, tx: 4)));
+
+        Assert.Equal(5, outputs.RepeatedAmount(Tx(3), Zano));
+        Assert.Equal(5, outputs.RepeatedAmount(Tx(4), Zano));
+        Assert.Equal(0, outputs.RepeatedAmount(Tx(4), OtherAsset));
+    }
+
+    [Fact]
+    public async Task SeveralRepeatedOutputsOfOneTransactionAddUp()
+    {
+        var outputs = await ReadAsync(Answer(Output(0, 1, 1), Output(1, 2, 1), Output(2, 1, 2, "18446744073709551615"), Output(3, 2, 2, "1"), Output(4, 1, 3)));
+
+        Assert.Equal(18446744073709551616m, outputs.RepeatedAmount(Tx(2).ToUpperInvariant(), Zano));
+        Assert.Equal(5, outputs.RepeatedAmount(Tx(3), Zano));
+    }
+
+    // The wallet gives every output its own number and keeps it when others are removed.
+    [Fact]
+    public async Task RemovedOutputsAreNoticed()
+        => Assert.Equal(6, (await ReadAsync(Answer(Output(2, 1, 1), Output(3, 2, 2), Output(8, 3, 3)))).Removed);
+
+    [Fact]
+    public async Task AnOutputWithoutAKeyIsNotRepeated()
+        => Assert.Equal(0, (await ReadAsync(Answer(Output(0, 0, 1), Output(1, 0, 2)))).RepeatedAmount(Tx(2), Zano));
+
+    // The wallet leaves out an empty list.
+    [Theory]
+    [InlineData("""{ "id": 0, "jsonrpc": "2.0", "result": { } }""")]
+    [InlineData("""{ "id": 0, "jsonrpc": "2.0", "result": { "outputs": [] } }""")]
+    [InlineData("""{ "result": { "more": { "outputs": [1, { }] }, "outputs": [] }, "error": null, "id": 0 }""")]
+    public async Task AWalletWithoutOutputsIsAnAnswer(string answer)
+        => Assert.Equal((0, 0L), await ReadAsync(answer) is { } outputs ? (outputs.Count, outputs.Removed) : (-1, -1));
+
+    [Fact]
+    public async Task AnErrorOfTheWalletIsPassedOn()
+    {
+        var error = await Assert.ThrowsAsync<JsonRpcClient.JsonRpcApiException>(() => ReadAsync("""{ "id": 0, "jsonrpc": "2.0", "error": { "code": -32601, "message": "Method not found" } }"""));
+
+        Assert.Equal(-32601, error.Error.Code);
+    }
+
+    public static TheoryData<string> Unusable => new()
+    {
+        "", "null", "[]", "{ }", """{ "result": null }""", """{ "result": [] }""", """{ "result": { "outputs": null } }""", """{ "result": { "outputs": [ 1 ] } }""",
+        // cut off
+        Answer(Output(0, 1, 1), Output(1, 2, 2))[..^400], Answer(Output(0, 1, 1))[..^6], Answer(Output(0, 1, 1), Output(1, 2, 2)).Replace("] } }", ""),
+        // no order, or an entry that says too little
+        Answer(Output(1, 1, 1), Output(0, 1, 2)), Answer(Output(1, 1, 1), Output(1, 1, 2)), Answer(Output(0, 1, 1).Replace("out_id", "id")), Answer(Output(0, 1, 1).Replace("tx_id", "tx")),
+        Answer(Output(0, 1, 1).Replace("\"amount\"", "\"sum\"")), Answer(Output(0, 1, 1).Replace("asset_id", "asset")), Answer(Output(0, 1, 1).Replace("pub_key", "key")), Answer(Output(0, 1, 1).Replace(1.ToString("x64"), "12"))
+    };
+
+    // Half a list must not pass for a whole one.
+    [Theory]
+    [MemberData(nameof(Unusable))]
+    public async Task AnythingElseIsNoAnswer(string answer)
+        => await Assert.ThrowsAnyAsync<JsonException>(() => ReadAsync(answer));
+
+    private sealed class Canned(string answer) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(answer) });
+    }
+}
