@@ -207,19 +207,22 @@ public class ZanoReorganizationTests
     }
 
     // It has a new block, but not enough confirmations there. The alert names those it has.
-    [Fact]
-    public async Task APaymentThatIsMinedAgainTooLateLosesItsConfirmations()
+    [Theory]
+    [InlineData(3)]
+    [InlineData(9)]
+    public async Task APaymentThatIsMinedAgainTooLateLosesItsConfirmations(int confirmations)
     {
         var (listener, invoice) = Settled(10);
-        listener.Endpoints.WalletReceipts[0].Height = WalletHeight - 3;
+        listener.Endpoints.WalletReceipts[0].Height = WalletHeight - confirmations;
+        listener.Endpoints.WalletReadUpTo = WalletHeight - 1;
         await listener.PollAsync(Checks - 1);
         AssertStatus(PaymentStatus.Settled, invoice);
 
         await listener.PollAsync(1);
 
         AssertStatus(PaymentStatus.Processing, invoice);
-        Assert.Equal((WalletHeight - 3, 3L), (Details(invoice).BlockHeight, Details(invoice).ConfirmationCount));
-        Assert.Equal(3, Assert.IsType<ZanoPaymentReconciliationNotification>(Assert.Single(listener.Sent).Notification).Confirmations);
+        Assert.Equal((WalletHeight - confirmations, (long)confirmations), (Details(invoice).BlockHeight, Details(invoice).ConfirmationCount));
+        Assert.Equal(confirmations, Assert.IsType<ZanoPaymentReconciliationNotification>(Assert.Single(listener.Sent).Notification).Confirmations);
     }
 
     // Wallet and daemon can be connected to different nodes.
@@ -270,26 +273,31 @@ public class ZanoReorganizationTests
         AssertStatus(PaymentStatus.Processing, invoice);
     }
 
-    // The payment is mined again in the next block, and the wallet has it there. A daemon with the
-    // replaced block, but without the next one, is only behind.
-    [Fact]
-    public async Task ADaemonWithoutTheNewBlockOfThePaymentNeitherCountsNorEndsTheRow()
+    // The payment is mined again, and in the wallet it has enough confirmations in its new block.
+    // The daemon ends before that block, has fewer on top of it, or has another one in its place.
+    [Theory]
+    [InlineData(1, 0)]
+    [InlineData(10, 0)]
+    [InlineData(10, 1)]
+    [InlineData(10, 9)]
+    [InlineData(1, null)]
+    [InlineData(10, null)]
+    public async Task EnoughConfirmationsInTheWalletNeitherCountNorEndTheRow(int required, int? inTheDaemon)
     {
-        var (listener, invoice) = Settled(1);
+        const long newBlock = WalletHeight + 20;
+        var (listener, invoice) = Settled(required);
         ReplaceBlocks(listener);
         await listener.PollAsync(Checks - 1);
         listener.Endpoints.WalletLostBlockOf.Clear();
-        listener.Endpoints.WalletReceipts[0].Height = WalletHeight;
+        listener.Endpoints.WalletReceipts[0].Height = newBlock;
+        listener.Endpoints.WalletReadUpTo = newBlock + required - 1;
+        listener.Endpoints.DaemonHeights[Tx(1)] = inTheDaemon is null ? 0 : newBlock;
+        listener.Endpoints.DaemonSize = newBlock + (inTheDaemon ?? required);
 
-        await listener.PollAsync(10);
-        // Another node behind the same address has that block already.
-        listener.Endpoints.OtherNode[Tx(1)] = -1;
-        listener.Endpoints.DaemonHeights.Clear();
-        listener.Endpoints.DaemonSize = WalletHeight + 1;
         await listener.PollAsync(10);
         Assert.Empty(listener.Updated);
 
-        listener.Endpoints.DaemonHeights[Tx(1)] = 0;
+        listener.Endpoints.WalletLostBlockOf.Add(Tx(1));
         await listener.PollAsync(1);
         AssertStatus(PaymentStatus.Processing, invoice);
     }

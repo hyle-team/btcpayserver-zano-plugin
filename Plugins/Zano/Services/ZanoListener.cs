@@ -607,17 +607,18 @@ namespace BTCPayServer.Plugins.Zano.Services
                 return true;
 
             var blockHeight = Math.Max(0, keeperBlock);
-            var enough = GetStatus(new ZanoPaymentData
+            bool IsEnough(long block, long count) => GetStatus(new ZanoPaymentData
             {
-                BlockHeight = blockHeight,
-                ConfirmationCount = confirmations,
+                BlockHeight = block,
+                ConfirmationCount = count,
                 LockTime = cand.UnlockTime,
                 InvoiceSettledConfirmationThreshold = matchingInvoice.ConfirmationThreshold
             }, matchingInvoice.Invoice.SpeedPolicy);
             var settledKey = settled is null ? null : WorkKey(ctx.CryptoCode, matchingInvoice.Invoice.Id, settled.Id);
-            if (settled != null && !enough)
+            if (settled != null && !IsEnough(blockHeight, confirmations))
             {
-                var lost = await HasLostItsBlockAsync(ctx.CryptoCode, cand.TxHash, settledKey, settledBlock, cand.Height, keeperBlock,
+                var lost = await HasLostItsBlockAsync(ctx.CryptoCode, cand.TxHash, settledKey, settledBlock, cand.Height,
+                    newestBlock => IsEnough(cand.Height, newestBlock + 1 - cand.Height),
                     daemonFollowsWalletChain, evidence, answers, stats, probeToken, cancellationToken);
                 if (lost is not true)
                     return lost.HasValue;
@@ -664,16 +665,18 @@ namespace BTCPayServer.Plugins.Zano.Services
         // The number alone proves nothing. A daemon that is behind has fewer blocks too, for one
         // poll or for many, and BTCPay repeats its "payment settled" webhook when the payment
         // settles again. What counts is the block the payment settled in: both the wallet and the
-        // daemon must have another one in its place, in DropDetectionThreshold checks in a row.
+        // daemon must have another one in its place, and neither has the payment in a new block
+        // with enough confirmations, in DropDetectionThreshold checks in a row.
         // A payment that is mined again and has enough confirmations before that stays settled.
         // A check without an answer does not count and does not end the row, and neither does one
-        // in which the wallet or the daemon has not reached the blocks that matter. The row ends
-        // when one of the two has the payment in its block again. In memory only: a restart
-        // begins again.
-        // walletHeight and keeperBlock: the block the wallet and the daemon have it in now, if any.
+        // in which the wallet or the daemon has not reached that block, or only the daemon lacks
+        // confirmations. The row ends when one of the two has the payment in its block again.
+        // In memory only: a restart begins again.
+        // walletHeight: the block the wallet has it in now, 0 while it waits for one.
+        // walletHasEnough: whether it has enough confirmations there, given the wallet's newest block.
         // Null when the time ran out before the answer.
         private async Task<bool?> HasLostItsBlockAsync(
-            string cryptoCode, string transactionId, string key, long settledBlock, long walletHeight, long keeperBlock,
+            string cryptoCode, string transactionId, string key, long settledBlock, long walletHeight, Func<long, bool> walletHasEnough,
             bool? daemonFollowsWalletChain, ZanoLossEvidence evidence, DaemonAnswers answers, ZanoReconciliationStats stats,
             CancellationToken probeToken, CancellationToken cancellationToken)
         {
@@ -681,9 +684,13 @@ namespace BTCPayServer.Plugins.Zano.Services
             {
                 return false;
             }
-            if (walletHeight == 0 && !await WalletHasReachedAsync(cryptoCode, settledBlock, answers, stats, probeToken, cancellationToken))
+            if (await GetWalletHeightAsync(cryptoCode, answers, stats, probeToken, cancellationToken) is not { } newestBlock)
             {
                 return probeToken.IsCancellationRequested ? null : false;
+            }
+            if (walletHeight == 0 ? newestBlock < settledBlock : walletHasEnough(newestBlock))
+            {
+                return false;
             }
             if (await GetBlockTransactionsAsync(cryptoCode, settledBlock, answers, stats, probeToken, cancellationToken) is not { } transactions)
             {
@@ -693,14 +700,6 @@ namespace BTCPayServer.Plugins.Zano.Services
             {
                 evidence.InBlock(key);
                 return false;
-            }
-            // The wallet has it in a later block. A daemon that ends before that one has the
-            // payment in the pool, or not at all, and is only behind.
-            if (walletHeight > settledBlock && walletHeight > keeperBlock
-                && (await GetBlockTransactionsAsync(cryptoCode, walletHeight, answers, stats, probeToken, cancellationToken) is not { } current
-                    || current.Contains(transactionId)))
-            {
-                return probeToken.IsCancellationRequested ? null : false;
             }
             return evidence.WithoutBlock(key) >= DropDetectionThreshold;
         }
@@ -741,10 +740,10 @@ namespace BTCPayServer.Plugins.Zano.Services
             return transactions;
         }
 
-        // Whether the wallet has read that block, asked for once per pass. Until then it lists a
-        // payment in it as waiting, or not at all, and that says nothing. False without an answer.
-        private async Task<bool> WalletHasReachedAsync(
-            string cryptoCode, long height, DaemonAnswers answers, ZanoReconciliationStats stats, CancellationToken probeToken, CancellationToken cancellationToken)
+        // The newest block the wallet has read, asked for once per pass. It lists a payment in a
+        // later one as waiting, or not at all, and that says nothing. Null without an answer.
+        private async Task<long?> GetWalletHeightAsync(
+            string cryptoCode, DaemonAnswers answers, ZanoReconciliationStats stats, CancellationToken probeToken, CancellationToken cancellationToken)
         {
             if (answers.WalletHeight is null)
             {
@@ -768,10 +767,10 @@ namespace BTCPayServer.Plugins.Zano.Services
                 catch (Exception)
                 {
                     stats.Inconclusive++;
-                    return false;
+                    return null;
                 }
             }
-            return answers.WalletHeight >= height;
+            return answers.WalletHeight == 0 ? null : answers.WalletHeight;
         }
 
         // Wallet-wide reconciliation pass over every recorded payment the wallet did
@@ -993,7 +992,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                 // behind, a payment in the newest block looks like a lost one.
                 if (existingDetails.BlockHeight > 0)
                 {
-                    var transactions = await WalletHasReachedAsync(ctx.CryptoCode, existingDetails.BlockHeight, answers, stats, probeToken, cancellationToken)
+                    var transactions = await GetWalletHeightAsync(ctx.CryptoCode, answers, stats, probeToken, cancellationToken) >= existingDetails.BlockHeight
                         ? await GetBlockTransactionsAsync(ctx.CryptoCode, existingDetails.BlockHeight, answers, stats, probeToken, cancellationToken)
                         : null;
                     if (transactions is null && probeToken.IsCancellationRequested)
