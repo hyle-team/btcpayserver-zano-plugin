@@ -31,17 +31,13 @@ namespace BTCPayServer.Plugins.Zano.Payments
         {
             // Canonical Zano deeplink (https://docs.zano.org/docs/use/deeplinks/)
             // accepted by both the desktop wallet (qt-daemon) and the mobile wallet.
+            // The asset is named for ZANO too: the desktop wallet refuses a link without asset_id.
             var assetId = SavedAssetId(prompt);
             if (assetId is null)
                 return null;
 
             var due = prompt.Calculate().Due.ToString(CultureInfo.InvariantCulture);
-            var uri = $"{_network.UriScheme}:action=send&address={prompt.Destination}&amount={due}";
-            if (!_network.IsNative)
-            {
-                uri += $"&asset_id={assetId}";
-            }
-            return uri;
+            return $"{_network.UriScheme}:action=send&address={prompt.Destination}&amount={due}&asset_id={assetId}";
         }
     }
 }
