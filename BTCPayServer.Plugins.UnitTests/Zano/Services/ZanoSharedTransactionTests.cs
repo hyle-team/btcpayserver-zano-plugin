@@ -83,7 +83,8 @@ public class ZanoSharedTransactionTests
         await listener.PollAsync(5);
 
         Assert.Equal(5, listener.Endpoints.DaemonLookups[Tx(1)]);
-        Assert.Equal(gone ? 0 : 5, listener.Endpoints.Calls.GetValueOrDefault("get_blocks_details"));
+        // The block it was in, and whether the wallet has read that far.
+        Assert.Equal((5, 5), (listener.Endpoints.Calls["get_blocks_details"], listener.Endpoints.Calls["get_wallet_info"]));
         Assert.Equal(gone, listener.Scanned.All(i => Details(i).HeldAt.HasValue));
         AssertStatus(gone ? PaymentStatus.Settled : PaymentStatus.Processing, listener.Scanned);
     }

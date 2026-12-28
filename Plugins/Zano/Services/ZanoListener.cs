@@ -577,7 +577,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                 var settledKey = settled is null ? null : WorkKey(ctx.CryptoCode, matchingInvoice.Invoice.Id, settled.Id);
                 if (settled != null && !enough)
                 {
-                    if (!await HasLostItsBlockAsync(ctx.CryptoCode, cand.TxHash, settledKey, settledBlock, cand.Height,
+                    if (!await HasLostItsBlockAsync(ctx.CryptoCode, cand.TxHash, settledKey, settledBlock, cand.Height, keeperBlock,
                             daemonFollowsWalletChain, evidence, answers, stats, probeToken, cancellationToken))
                         continue;
                 }
@@ -629,11 +629,13 @@ namespace BTCPayServer.Plugins.Zano.Services
         // settles again. What counts is the block the payment settled in: both the wallet and the
         // daemon must have another one in its place, in DropDetectionThreshold checks in a row.
         // A payment that is mined again and has enough confirmations before that stays settled.
-        // A check without an answer, or on a daemon without a block at that height, does not
-        // count and does not end the row. It ends when one of the two has the payment in its
-        // block again. In memory only: a restart begins again.
+        // A check without an answer does not count and does not end the row, and neither does one
+        // in which the wallet or the daemon has not reached the blocks that matter. The row ends
+        // when one of the two has the payment in its block again. In memory only: a restart
+        // begins again.
+        // walletHeight and keeperBlock: the block the wallet and the daemon have it in now, if any.
         private async Task<bool> HasLostItsBlockAsync(
-            string cryptoCode, string transactionId, string key, long settledBlock, long walletHeight,
+            string cryptoCode, string transactionId, string key, long settledBlock, long walletHeight, long keeperBlock,
             bool? daemonFollowsWalletChain, ZanoLossEvidence evidence, DaemonAnswers answers, ZanoReconciliationStats stats,
             CancellationToken probeToken, CancellationToken cancellationToken)
         {
@@ -641,33 +643,11 @@ namespace BTCPayServer.Plugins.Zano.Services
             {
                 return false;
             }
-
-            if (!answers.Blocks.TryGetValue(settledBlock, out var transactions))
+            if (walletHeight == 0 && !await WalletHasReachedAsync(cryptoCode, settledBlock, answers, stats, probeToken, cancellationToken))
             {
-                stats.Lookups++;
-                try
-                {
-                    transactions = await ZanoChainEvidence.GetBlockTransactionsAsync(
-                        _zanoRpcProvider.DaemonRpcClients[cryptoCode], settledBlock, probeToken);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning("Zano reconciliation: the daemon did not return block {Height} ({ErrorType})", settledBlock, ex.GetType().Name);
-                }
-                if (transactions is null)
-                {
-                    stats.Inconclusive++;
-                }
-                if (!probeToken.IsCancellationRequested)
-                {
-                    answers.Blocks[settledBlock] = transactions;
-                }
+                return false;
             }
-            if (transactions is null)
+            if (await GetBlockTransactionsAsync(cryptoCode, settledBlock, answers, stats, probeToken, cancellationToken) is not { } transactions)
             {
                 return false;
             }
@@ -676,7 +656,84 @@ namespace BTCPayServer.Plugins.Zano.Services
                 evidence.InBlock(key);
                 return false;
             }
+            // The wallet has it in a later block. A daemon that ends before that one has the
+            // payment in the pool, or not at all, and is only behind.
+            if (walletHeight > settledBlock && walletHeight > keeperBlock
+                && (await GetBlockTransactionsAsync(cryptoCode, walletHeight, answers, stats, probeToken, cancellationToken) is not { } current
+                    || current.Contains(transactionId)))
+            {
+                return false;
+            }
             return evidence.WithoutBlock(key) >= DropDetectionThreshold;
+        }
+
+        // The transactions of the daemon's block at that height, asked for once per pass. Null
+        // when it has no block there, or gave no answer.
+        private async Task<HashSet<string>> GetBlockTransactionsAsync(
+            string cryptoCode, long height, DaemonAnswers answers, ZanoReconciliationStats stats, CancellationToken probeToken, CancellationToken cancellationToken)
+        {
+            if (answers.Blocks.TryGetValue(height, out var transactions))
+            {
+                return transactions;
+            }
+            stats.Lookups++;
+            try
+            {
+                transactions = await ZanoChainEvidence.GetBlockTransactionsAsync(_zanoRpcProvider.DaemonRpcClients[cryptoCode], height, probeToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (!probeToken.IsCancellationRequested)
+            {
+                _logger.LogWarning("Zano reconciliation: the daemon did not return block {Height} ({ErrorType})", height, ex.GetType().Name);
+            }
+            catch (Exception)
+            {
+                // The time ran out, so there was no answer. Another step of the pass has its own time.
+                stats.Inconclusive++;
+                return null;
+            }
+            if (transactions is null)
+            {
+                stats.Inconclusive++;
+            }
+            answers.Blocks[height] = transactions;
+            return transactions;
+        }
+
+        // Whether the wallet has read that block, asked for once per pass. Until then it lists a
+        // payment in it as waiting, or not at all, and that says nothing. False without an answer.
+        private async Task<bool> WalletHasReachedAsync(
+            string cryptoCode, long height, DaemonAnswers answers, ZanoReconciliationStats stats, CancellationToken probeToken, CancellationToken cancellationToken)
+        {
+            if (answers.WalletHeight is null)
+            {
+                stats.Lookups++;
+                try
+                {
+                    var info = await _zanoRpcProvider.WalletRpcClients[cryptoCode].SendCommandAsync<JsonRpcClient.NoRequestModel, GetWalletInfoResponse>(
+                        "get_wallet_info", JsonRpcClient.NoRequestModel.Instance, probeToken);
+                    answers.WalletHeight = info?.CurrentHeight ?? 0;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (!probeToken.IsCancellationRequested)
+                {
+                    _logger.LogWarning("Zano reconciliation: the wallet did not return its height ({ErrorType})", ex.GetType().Name);
+                    stats.Inconclusive++;
+                    answers.WalletHeight = 0;
+                }
+                catch (Exception)
+                {
+                    stats.Inconclusive++;
+                    return false;
+                }
+            }
+            return answers.WalletHeight >= height;
         }
 
         // Wallet-wide reconciliation pass over every recorded payment the wallet did
@@ -891,6 +948,32 @@ namespace BTCPayServer.Plugins.Zano.Services
                         existingDetails.TransactionId, existingDetails.PaymentId, invoice.Id);
                     Seen(NextAnswer());
                     continue;
+                }
+
+                // Neither of them says anything about a block that it has not reached. With both
+                // behind, a payment in the newest block looks like a lost one.
+                if (existingDetails.BlockHeight > 0)
+                {
+                    var transactions = await WalletHasReachedAsync(ctx.CryptoCode, existingDetails.BlockHeight, answers, stats, probeToken, cancellationToken)
+                        ? await GetBlockTransactionsAsync(ctx.CryptoCode, existingDetails.BlockHeight, answers, stats, probeToken, cancellationToken)
+                        : null;
+                    if (transactions is null && probeToken.IsCancellationRequested)
+                    {
+                        Unanswered(NextAnswer());
+                        continue;
+                    }
+                    if (transactions is null)
+                    {
+                        // Not a fault of the endpoint, so the pass goes on.
+                        evidence.Unanswered(key, NextAnswer());
+                        continue;
+                    }
+                    if (transactions.Contains(existingDetails.TransactionId))
+                    {
+                        // Another node behind the same address has it.
+                        Seen(NextAnswer());
+                        continue;
+                    }
                 }
 
                 // Both sources agree the settled payment's transaction is gone.
@@ -1544,6 +1627,9 @@ namespace BTCPayServer.Plugins.Zano.Services
         {
             public Dictionary<string, DaemonProbeResult> Transactions { get; } = new(StringComparer.OrdinalIgnoreCase);
             public Dictionary<long, HashSet<string>> Blocks { get; } = [];
+
+            // The newest block of the wallet, 0 when it did not say. Null before the question.
+            public long? WalletHeight { get; set; }
         }
 
         // Payments to invoices that are no longer scanned: expired, invalid, settled or

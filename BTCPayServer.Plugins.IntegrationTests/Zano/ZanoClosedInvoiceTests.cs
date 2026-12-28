@@ -225,6 +225,7 @@ public class ZanoClosedInvoiceTests(ITestOutputHelper helper) : ZanoIntegrationT
             object body = payload.Value<string>("method") switch
             {
                 "get_recent_txs_and_info2" => new { result = new { transfers = Payments.Select(Row).Append(new { tx_hash = AnchorTx, height = 985 }), total_transfers = inBlock.Length, last_item_index = inBlock.Length - 1 } },
+                "get_wallet_info" => new { result = new { current_height = 999 } },
                 "get_bulk_payments" => new { result = new { } },
                 "get_tx_details" when inBlock.Contains(tx) => new { result = new { status = "OK", tx_info = new { id = tx, keeper_block = 985 } } },
                 "get_tx_details" when Pool.Contains(tx) => new { result = new { status = "OK", tx_info = new { id = tx, keeper_block = -1 } } },

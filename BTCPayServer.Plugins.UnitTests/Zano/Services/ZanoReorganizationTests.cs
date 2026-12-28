@@ -183,6 +183,22 @@ public class ZanoReorganizationTests
         AssertStatus(PaymentStatus.Processing, invoice);
     }
 
+    // It has a new block, but not enough confirmations there. The alert names those it has.
+    [Fact]
+    public async Task APaymentThatIsMinedAgainTooLateLosesItsConfirmations()
+    {
+        var (listener, invoice) = Settled(10);
+        listener.Endpoints.WalletReceipts[0].Height = WalletHeight - 3;
+        await listener.PollAsync(Checks - 1);
+        AssertStatus(PaymentStatus.Settled, invoice);
+
+        await listener.PollAsync(1);
+
+        AssertStatus(PaymentStatus.Processing, invoice);
+        Assert.Equal((WalletHeight - 3, 3L), (Details(invoice).BlockHeight, Details(invoice).ConfirmationCount));
+        Assert.Equal(3, Assert.IsType<ZanoPaymentReconciliationNotification>(Assert.Single(listener.Sent).Notification).Confirmations);
+    }
+
     // Wallet and daemon can be connected to different nodes.
     [Theory]
     [InlineData("the wallet still has the payment in its block")]
@@ -229,6 +245,179 @@ public class ZanoReorganizationTests
         }
 
         AssertStatus(PaymentStatus.Processing, invoice);
+    }
+
+    // The payment is mined again in the next block, and the wallet has it there. A daemon with the
+    // replaced block, but without the next one, is only behind.
+    [Fact]
+    public async Task ADaemonWithoutTheNewBlockOfThePaymentNeitherCountsNorEndsTheRow()
+    {
+        var (listener, invoice) = Settled(1);
+        ReplaceBlocks(listener);
+        await listener.PollAsync(Checks - 1);
+        listener.Endpoints.WalletLostBlockOf.Clear();
+        listener.Endpoints.WalletReceipts[0].Height = WalletHeight;
+
+        await listener.PollAsync(10);
+        // Another node behind the same address has that block already.
+        listener.Endpoints.OtherNode[Tx(1)] = -1;
+        listener.Endpoints.DaemonHeights.Clear();
+        listener.Endpoints.DaemonSize = WalletHeight + 1;
+        await listener.PollAsync(10);
+        Assert.Empty(listener.Updated);
+
+        listener.Endpoints.DaemonHeights[Tx(1)] = 0;
+        await listener.PollAsync(1);
+        AssertStatus(PaymentStatus.Processing, invoice);
+    }
+
+    // The daemon is on a short fork, and the wallet has not read the payment's block yet.
+    [Fact]
+    public async Task AWalletThatIsBehindSaysNothingAboutTheBlock()
+    {
+        var (listener, invoice) = Settled(1);
+        ReplaceBlocks(listener);
+        listener.Endpoints.WalletReadUpTo = Details(invoice).BlockHeight - 1;
+        await listener.PollAsync(30);
+        Assert.Empty(listener.Updated);
+
+        listener.Endpoints.WalletReadUpTo++;
+        await listener.PollAsync(Checks - 1);
+        AssertStatus(PaymentStatus.Settled, invoice);
+        await listener.PollAsync(1);
+        AssertStatus(PaymentStatus.Processing, invoice);
+    }
+
+    // Right after a new block a poll can reach a daemon that does not have it yet, and that never
+    // heard of the transaction. A wallet that is behind too lists it as waiting, or not at all.
+    [Theory]
+    [InlineData(0, true, true)]
+    [InlineData(1, true, true)]
+    [InlineData(1, true, true, false)]
+    [InlineData(1, true, false)]
+    [InlineData(1, false, true)]
+    public async Task ASideThatHasNotReachedTheBlockProvesNoLoss(int required, bool walletBehind, bool daemonBehind, bool walletListsIt = true)
+    {
+        var (listener, invoice) = Settled(required);
+        await listener.PollAsync(1);
+        listener.Updated.Clear();
+        listener.Endpoints.DaemonLacks.Add(Tx(1));
+        listener.Endpoints.WalletLostBlockOf.Add(Tx(1));
+        if (!walletListsIt)
+        {
+            listener.Endpoints.WalletReceipts.Clear();
+        }
+        var block = Details(invoice).BlockHeight;
+        listener.Endpoints.WalletReadUpTo = walletBehind ? block - 1 : block;
+        listener.Endpoints.DaemonSize = daemonBehind ? block : block + 1;
+        await listener.PollAsync(30);
+        Assert.Empty(listener.Updated);
+        Assert.Empty(listener.Sent);
+
+        // Both have another block there now, so the payment is gone.
+        listener.Endpoints.WalletReadUpTo = block;
+        listener.Endpoints.DaemonSize = block + 1;
+        await listener.PollAsync(Checks - 1);
+        AssertStatus(PaymentStatus.Settled, invoice);
+        await listener.PollAsync(1);
+        AssertStatus(PaymentStatus.Unaccounted, invoice);
+    }
+
+    // The time for the lookups runs out at this question.
+    [Theory]
+    [InlineData("wallet height", true)]
+    [InlineData("block 999", true)]
+    [InlineData("wallet height", false)]
+    [InlineData("block 999", false)]
+    public async Task AQuestionWithoutAnAnswerNeitherCountsNorEndsTheRow(string question, bool gone)
+    {
+        var (listener, invoice) = Settled(1);
+        ReplaceBlocks(listener);
+        listener.Endpoints.DaemonLacks.UnionWith(gone ? [Tx(1)] : []);
+        await listener.PollAsync(Checks - 1);
+
+        listener.Endpoints.DaemonHangsOnceOn.Add(question);
+        await listener.PollAsync(1);
+        Assert.Empty(listener.Endpoints.DaemonHangsOnceOn);
+        AssertStatus(PaymentStatus.Settled, invoice);
+
+        await listener.PollAsync(1);
+        AssertStatus(gone ? PaymentStatus.Unaccounted : PaymentStatus.Processing, invoice);
+    }
+
+    // The rows before it used up the time. It could be cut short every time, if it did not go first.
+    [Fact]
+    public async Task ACheckThatWasCutShortGoesFirstInTheNextPoll()
+    {
+        var invoices = Enumerable.Range(1, 3).Select(n => Invoice(n, InvoiceStatus.Settled, PaymentStatus.Settled)).ToArray();
+        SetDetail(invoices[1], "blockHeight", AnchorHeight + 1);
+        var listener = new PassListener(new FakeRpc(), invoices);
+        listener.Endpoints.DaemonHangsOnceOn.Add($"block {AnchorHeight + 1}");
+        await listener.PollAsync(1);
+        Assert.Equal([1, 0, 0], invoices.Select(i => Details(i).MissingPollCount));
+
+        listener.Endpoints.DaemonAnswersPerPass = 1;
+        await listener.PollAsync(1);
+
+        Assert.Equal([1, 1, 0], invoices.Select(i => Details(i).MissingPollCount));
+    }
+
+    // That is not kept as an answer. The search for lost payments has its own time.
+    [Theory]
+    [InlineData("wallet height")]
+    [InlineData("block 985")]
+    public async Task ALossIsCheckedAlsoWhenTheTimeForTheReplacedBlocksRanOut(string question)
+    {
+        var invoices = Enumerable.Range(1, 2).Select(n => Invoice(n, InvoiceStatus.Settled, PaymentStatus.Settled)).ToArray();
+        var listener = new PassListener(new FakeRpc { WalletReceipts = [Receipt(1), Receipt(2)] }, invoices);
+        listener.Endpoints.WalletLostBlockOf.UnionWith([Tx(1), Tx(2)]);
+        listener.Endpoints.DaemonHeights[Tx(1)] = 0;
+        listener.Endpoints.DaemonLacks.Add(Tx(2));
+        listener.Endpoints.DaemonHangsOnceOn.Add(question);
+
+        await listener.PollAsync(1);
+
+        Assert.Empty(listener.Endpoints.DaemonHangsOnceOn);
+        Assert.Equal((0, 1), (Details(invoices[0]).MissingPollCount, Details(invoices[1]).MissingPollCount));
+    }
+
+    // They are asked for in every poll, but nobody can say anything about them yet. The loss of
+    // another payment does not wait for that.
+    [Fact]
+    public async Task PaymentsInABlockThatIsNotReachedDoNotHoldUpALoss()
+    {
+        var invoices = Enumerable.Range(1, 1 + ZanoListener.LossLimit).Select(n => Invoice(n, InvoiceStatus.Settled, PaymentStatus.Settled)).ToArray();
+        foreach (var invoice in invoices[1..])
+        {
+            SetDetail(invoice, "blockHeight", WalletHeight - 1);
+        }
+        var listener = new PassListener(new FakeRpc { DaemonSize = WalletHeight - 1 }, invoices);
+
+        await listener.PollAsync(Checks);
+
+        AssertStatus(PaymentStatus.Unaccounted, invoices[0]);
+        AssertStatus(PaymentStatus.Settled, invoices[1..]);
+        Assert.All(invoices[1..], i => Assert.Equal((0, (long?)null), (Details(i).MissingPollCount, Details(i).HeldAt)));
+    }
+
+    // The daemon's address leads to several nodes. One does not know the transaction, the other
+    // one has it in its block.
+    [Fact]
+    public async Task ATransactionThatIsInItsBlockIsNotLost()
+    {
+        var (listener, invoice) = Settled(1);
+        listener.Endpoints.WalletLostBlockOf.Add(Tx(1));
+        listener.Endpoints.DaemonLacks.Add(Tx(1));
+        await listener.PollAsync(Checks - 1);
+        Assert.Equal(Checks - 1, Details(invoice).MissingPollCount);
+
+        listener.Endpoints.DaemonLacks.Clear();
+        listener.Endpoints.OtherNode[Tx(1)] = null;
+        await listener.PollAsync(10);
+
+        AssertStatus(PaymentStatus.Settled, invoice);
+        Assert.Equal(0, Details(invoice).MissingPollCount);
+        Assert.Empty(listener.Sent);
     }
 
     [Fact]

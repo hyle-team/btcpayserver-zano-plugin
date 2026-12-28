@@ -302,7 +302,7 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
         private readonly JsonRpcClient _daemon;
         private readonly HttpClient _walletClient;
         private readonly HttpClient _daemonClient;
-        public HistoryTransport Wallet { get; } = new();
+        public HistoryTransport Wallet { get; }
         public DaemonTransport Daemon { get; }
 
         public ProbeFixture(ZanoRpcProvider rpc, long height, string reply, string cryptoCode = "ZANO")
@@ -311,6 +311,7 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
             _cryptoCode = cryptoCode;
             _wallet = rpc.WalletRpcClients[cryptoCode];
             _daemon = rpc.DaemonRpcClients[cryptoCode];
+            Wallet = new HistoryTransport(height);
             Daemon = new DaemonTransport(height, reply);
             _walletClient = new HttpClient(Wallet);
             _daemonClient = new HttpClient(Daemon);
@@ -398,7 +399,7 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
         }
     }
 
-    internal sealed class HistoryTransport : HttpMessageHandler
+    internal sealed class HistoryTransport(long size) : HttpMessageHandler
     {
         public int Pages { get; private set; }
 
@@ -421,6 +422,10 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
                     Content = new StringContent(new JObject { ["result"] = new JObject { ["integrated_address"] = address } }.ToString(), Encoding.UTF8, "application/json")
                 };
             }
+            if (payload.Value<string>("method") == "get_wallet_info")
+            {
+                return Json(new JObject { ["current_height"] = size - 1, ["is_whatch_only"] = false });
+            }
             Assert.Equal("get_recent_txs_and_info2", payload.Value<string>("method"));
             var offset = payload["params"]!["offset"]!.Value<int>();
             Pages++;
@@ -432,10 +437,12 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
                 ["total_transfers"] = Receipts?.Length ?? 1_000_000,
                 ["last_item_index"] = Math.Max(0, offset + history.Length - 1)
             };
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(new JObject { ["result"] = result }.ToString(), Encoding.UTF8, "application/json")
-            };
+            return Json(result);
         }
+
+        private static HttpResponseMessage Json(JObject result) => new(HttpStatusCode.OK)
+        {
+            Content = new StringContent(new JObject { ["result"] = result }.ToString(), Encoding.UTF8, "application/json")
+        };
     }
 }
