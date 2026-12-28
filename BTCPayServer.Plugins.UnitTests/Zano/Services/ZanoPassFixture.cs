@@ -42,10 +42,10 @@ internal static class ZanoPassFixture
     public static string Tx(int n) => n.ToString("x64");
     public static string Pid(int n) => (0xabcdef0000000000UL + (ulong)n).ToString("x16");
 
-    public static ZanoTransfer Receipt(int n, string? asset = null) => new()
+    public static ZanoTransfer Receipt(int n, string? asset = null, long height = AnchorHeight) => new()
     {
         TxHash = Tx(n),
-        Height = AnchorHeight,
+        Height = height,
         SubtransfersByPid = [new() { PaymentId = Pid(n), Subtransfers = [new() { Amount = 1_000_000_000_000m, AssetId = asset ?? ZanoAssets.NativeAssetId, IsIncome = true }] }]
     };
 
@@ -267,6 +267,28 @@ internal static class ZanoPassFixture
 
         // Transactions older than the wallet's history window: only a lookup finds them.
         public HashSet<string> DaemonKnows { get; } = [];
+
+        // Number of blocks on the daemon's main chain. A daemon that is behind has fewer.
+        public long DaemonSize { get; set; } = WalletHeight;
+
+        // The daemon's block of a transaction, when it is another one than in the wallet. 0 is
+        // the pool.
+        public Dictionary<string, long> DaemonHeights { get; } = [];
+
+        // Their block was replaced. The wallet lists them as waiting, with their old height.
+        public HashSet<string> WalletLostBlockOf { get; } = [];
+
+        private long KeeperBlock(string hash)
+        {
+            var height = DaemonHeights.GetValueOrDefault(hash, WalletReceipts.FirstOrDefault(r => r.TxHash == hash)?.Height ?? AnchorHeight);
+            return height > 0 && height < DaemonSize ? height : -1;
+        }
+
+        private bool DaemonHas(string hash) => hash == AnchorTx
+            ? DaemonHasAnchor
+            : !DaemonLacks.Contains(hash) && (DaemonKnows.Contains(hash) || WalletReceipts.Any(r => r.TxHash == hash));
+
+        private bool IsWaiting(ZanoTransfer row) => row.Height == 0 || WalletLostBlockOf.Contains(row.TxHash);
         public Dictionary<string, int> DaemonLookups { get; } = [];
 
         // After this many lookups per pass (chain anchor aside) the daemon hangs, and with that
@@ -291,11 +313,14 @@ internal static class ZanoPassFixture
             switch (method)
             {
                 case "get_recent_txs_and_info2":
-                    var rows = WalletReceipts.Prepend(new() { TxHash = AnchorTx, Height = AnchorHeight }).ToLookup(row => row.Height == 0);
+                    var rows = WalletReceipts.Prepend(new() { TxHash = AnchorTx, Height = AnchorHeight }).ToLookup(IsWaiting);
                     body = new { result = HistoryPage(rows[true].ToList(), rows[false].ToList(), parameters.Value<int>("offset"), parameters.Value<int>("count")) };
                     break;
                 case "get_bulk_payments":
-                    body = new { result = new { payments = WalletStillLists.Select(tx => new { tx_hash = tx }) } };
+                    // Payments in a block, by payment ID.
+                    var ids = parameters["payment_ids"]!.Values<string>().ToHashSet();
+                    var inBlock = WalletReceipts.Where(row => !IsWaiting(row) && row.SubtransfersByPid.Any(p => ids.Contains(p.PaymentId)));
+                    body = new { result = new { payments = WalletStillLists.Union(inBlock.Select(row => row.TxHash)).Select(tx => new { tx_hash = tx }) } };
                     break;
                 case "make_integrated_address":
                     if (AddressError != null)
@@ -319,9 +344,8 @@ internal static class ZanoPassFixture
                         body = new { result = new { status = "BUSY" } };
                         break;
                     }
-                    var known = hash == AnchorTx ? DaemonHasAnchor : !DaemonLacks.Contains(hash) && (DaemonKnows.Contains(hash) || WalletReceipts.Any(r => r.TxHash == hash));
-                    body = known
-                        ? new { result = new { status = "OK", tx_info = new { id = hash, keeper_block = AnchorHeight } } }
+                    body = DaemonHas(hash)
+                        ? new { result = new { status = "OK", tx_info = new { id = hash, keeper_block = KeeperBlock(hash) } } }
                         : new { error = new { code = -14, message = "tx is not found" } };
                     break;
                 case "get_blocks_details":
@@ -331,13 +355,16 @@ internal static class ZanoPassFixture
                         result = new
                         {
                             status = "OK",
-                            blocks = Enumerable.Range(0, parameters.Value<int>("count")).Select(i => start + i).Where(h => h < WalletHeight).Select(h => new
+                            blocks = Enumerable.Range(0, parameters.Value<int>("count")).Select(i => start + i).Where(h => h < DaemonSize).Select(h => new
                             {
                                 height = h,
                                 id = h.ToString("x64"),
                                 prev_id = (h - 1).ToString("x64"),
                                 is_orphan = false,
-                                transactions_details = h == AnchorHeight ? WalletReceipts.Select(r => new { id = r.TxHash }).ToArray() : []
+                                // The coinbase transaction comes first, in every block.
+                                transactions_details = WalletReceipts.Select(r => r.TxHash).Union(DaemonKnows)
+                                    .Where(tx => DaemonHas(tx) && KeeperBlock(tx) == h)
+                                    .Prepend(h.ToString("x64").Replace('0', 'c')).Select(tx => new { id = tx })
                             })
                         }
                     };

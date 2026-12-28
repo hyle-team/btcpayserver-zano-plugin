@@ -53,6 +53,34 @@ public class ZanoChainEvidenceTests
         Assert.Equal(confirmations, count);
     }
 
+    [Theory]
+    [InlineData("""{"status":"OK","blocks":[{"height":100,"is_orphan":false,"transactions_details":[{"id":"coinbase"},{"id":"TX"}]}]}""", false)]
+    [InlineData("""{"status":"OK","blocks":[{"height":100,"is_orphan":false,"transactions_details":[{"id":"coinbase"},{"id":"other"}]}]}""", true)]
+    // A daemon that is behind.
+    [InlineData("""{"status":"OK","blocks":[]}""", null)]
+    [InlineData("""{"status":"OK"}""", null)]
+    // Not the answer to the question.
+    [InlineData("""{"status":"BUSY","blocks":[{"height":100,"is_orphan":false,"transactions_details":[{"id":"coinbase"}]}]}""", null)]
+    [InlineData("""{"status":"OK","blocks":[{"height":101,"is_orphan":false,"transactions_details":[{"id":"coinbase"}]}]}""", null)]
+    [InlineData("""{"status":"OK","blocks":[{"height":100,"is_orphan":true,"transactions_details":[{"id":"coinbase"}]}]}""", null)]
+    [InlineData("""{"status":"OK","blocks":[{"height":100,"is_orphan":false,"transactions_details":[]}]}""", null)]
+    [InlineData("""{"status":"OK","blocks":[{"height":100,"is_orphan":false}]}""", null)]
+    [InlineData("""{"status":"OK","blocks":[null]}""", null)]
+    public async Task OnlyAnotherBlockAtThatHeightReplacesABlock(string reply, bool? expected)
+    {
+        using var client = new HttpClient(new FixedReply(reply.Replace("TX", RangeTransport.TransactionId)));
+        var daemon = new JsonRpcClient(new Uri("http://daemon.invalid"), client);
+
+        Assert.Equal(expected, await ZanoChainEvidence.WasBlockReplacedAsync(
+            daemon, RangeTransport.TransactionId, 100, TestContext.Current.CancellationToken));
+    }
+
+    private sealed class FixedReply(string result) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent($$"""{"result":{{result}}}""", Encoding.UTF8, "application/json") });
+    }
+
     private sealed class RangeTransport(bool differentBranch, bool reorgBeforeAnchor, long size = long.MaxValue) : HttpMessageHandler
     {
         public int InclusionReads { get; private set; }

@@ -24,6 +24,10 @@ namespace BTCPayServer.Plugins.Zano.Services
         private readonly Dictionary<string, long> _seen = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, Queue<long>> _unanswered = new(StringComparer.OrdinalIgnoreCase);
 
+        // Payments that lost their block, but not their transaction: the number of checks in a
+        // row that showed it (see ZanoListener.HasLostItsBlockAsync).
+        private readonly Dictionary<string, int> _withoutBlock = new(StringComparer.OrdinalIgnoreCase);
+
         // A cached daemon answer must be newer than this. 0 while nothing is missing.
         public long LatestFirstMiss { get; private set; }
 
@@ -65,14 +69,19 @@ namespace BTCPayServer.Plugins.Zano.Services
             }
         }
 
+        public int WithoutBlock(string key) => _withoutBlock[key] = _withoutBlock.GetValueOrDefault(key) + 1;
+
+        public void InBlock(string key) => _withoutBlock.Remove(key);
+
         // Forget payments that are no longer settled or no longer scanned.
         public void Retain(IReadOnlySet<string> keys)
         {
-            foreach (var key in _firstMiss.Keys.Concat(_seen.Keys).Concat(_unanswered.Keys).Where(k => !keys.Contains(k)).ToList())
+            foreach (var key in _firstMiss.Keys.Concat(_seen.Keys).Concat(_unanswered.Keys).Concat(_withoutBlock.Keys).Where(k => !keys.Contains(k)).ToList())
             {
                 _firstMiss.Remove(key);
                 _seen.Remove(key);
                 _unanswered.Remove(key);
+                _withoutBlock.Remove(key);
             }
             ResetWhenNothingIsMissing();
         }

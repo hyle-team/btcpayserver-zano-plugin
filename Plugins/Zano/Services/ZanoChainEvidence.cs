@@ -101,6 +101,18 @@ internal sealed class ZanoChainEvidence
         return proven;
     }
 
+    // Whether another block is on the main chain in place of the one that had the transaction.
+    // Null when the daemon has no block at that height: it may only be behind.
+    public static async Task<bool?> WasBlockReplacedAsync(JsonRpcClient daemon, string txId, long height, CancellationToken token)
+    {
+        var response = await daemon.SendCommandAsync<object, MainChainRangeResponse>(
+            "get_blocks_details", new { height_start = height, count = 1, ignore_transactions = false }, token);
+        // A block always lists its coinbase transaction.
+        return IsOk(response?.Status) && response.Blocks is [{ IsOrphan: false, Transactions.Length: > 0 } block] && block.Height == height
+            ? !block.Transactions.Any(tx => SameHash(tx?.Id, txId))
+            : null;
+    }
+
     private static async Task<bool> IsCanonicalAsync(JsonRpcClient daemon, long height, string hash, CancellationToken token)
     {
         try
