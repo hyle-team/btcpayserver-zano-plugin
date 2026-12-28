@@ -1191,6 +1191,9 @@ namespace BTCPayServer.Plugins.Zano.Services
             }
         }
 
+        // Core's list of monitored invoices and the closed invoices that still need
+        // reconciliation. A closed invoice always comes with ALL its payments: core lists it
+        // because one of them waits for confirmations, and with that one only.
         internal virtual async Task<InvoiceEntity[]> GetReconciliationInvoices(
             PaymentMethodId paymentMethodId,
             CancellationToken cancellationToken)
@@ -1211,7 +1214,9 @@ namespace BTCPayServer.Plugins.Zano.Services
                 _reconciliationSelection[paymentMethod] = (now, eligibleIds);
             }
 
-            if (eligibleIds.Length == 0)
+            var closedIds = monitored.Where(invoice => invoice.Status is not (InvoiceStatus.New or InvoiceStatus.Processing))
+                .Select(invoice => invoice.Id).Union(eligibleIds, StringComparer.OrdinalIgnoreCase).ToArray();
+            if (closedIds.Length == 0)
             {
                 return monitored;
             }
@@ -1219,7 +1224,7 @@ namespace BTCPayServer.Plugins.Zano.Services
             InvoiceEntity[] closed;
             try
             {
-                closed = await LoadInvoicesAsync(eligibleIds, cancellationToken);
+                closed = await LoadInvoicesAsync(closedIds, cancellationToken);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -1234,9 +1239,13 @@ namespace BTCPayServer.Plugins.Zano.Services
                 return monitored;
             }
 
-            _incompleteScans[paymentMethod] = false;
-            return monitored
-                .Concat(closed)
+            // An empty selection may be one that failed.
+            if (eligibleIds.Length > 0)
+            {
+                _incompleteScans[paymentMethod] = false;
+            }
+            return closed
+                .Concat(monitored)
                 .GroupBy(invoice => invoice.Id, StringComparer.OrdinalIgnoreCase)
                 .Select(group => group.First())
                 .ToArray();

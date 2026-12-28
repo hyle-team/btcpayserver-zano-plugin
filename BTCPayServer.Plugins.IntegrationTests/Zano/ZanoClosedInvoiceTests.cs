@@ -1,0 +1,165 @@
+using System.Collections.Immutable;
+using System.Net;
+using System.Text;
+
+using BTCPayServer.Data;
+using BTCPayServer.Payments;
+using BTCPayServer.Plugins.Zano;
+using BTCPayServer.Plugins.Zano.Configuration;
+using BTCPayServer.Plugins.Zano.Payments;
+using BTCPayServer.Plugins.Zano.RPC;
+using BTCPayServer.Plugins.Zano.Services;
+using BTCPayServer.Services.Invoices;
+using BTCPayServer.Tests;
+
+using Microsoft.Extensions.Hosting;
+
+using Newtonsoft.Json.Linq;
+
+using Xunit;
+
+namespace BTCPayServer.Plugins.IntegrationTests.Zano;
+
+// Core lists a closed invoice while one of its payments waits for confirmations, and with that
+// payment only. The loss check has to see the settled ones all the same.
+public class ZanoClosedInvoiceTests(ITestOutputHelper helper) : ZanoIntegrationTestBase(helper)
+{
+    private static readonly PaymentMethodId Method = PaymentTypes.CHAIN.GetPaymentMethodId("ZANO");
+    private static readonly string AnchorTx = new('a', 64);
+
+    // In the last case the other payment waits for so long that only core still lists the invoice.
+    [Theory]
+    [InlineData("Settled", 2, null)]
+    [InlineData("Settled", 2, 0)]
+    [InlineData("Expired", 2, 0)]
+    [InlineData("Invalid", 2, 0)]
+    [InlineData("Settled", 80, 70)]
+    public async Task AClosedInvoiceComesWithAllItsPayments(string status, int settledHoursAgo, int? anotherOneWaitsForHours)
+    {
+        await using var server = CreateServerTester(newDb: true);
+        var listener = await StartAsync(server);
+        await SaveAsync(server, Invoice(server, 1, status, settledHoursAgo, anotherOneWaitsForHours));
+
+        var invoice = Assert.Single(await listener.GetReconciliationInvoices(Method, TestContext.Current.CancellationToken));
+
+        Assert.Equal(anotherOneWaitsForHours.HasValue ? [Tx(1), Tx(101)] : [Tx(1)], invoice.GetPayments(false).Select(p => p.Id.Split('#')[0]).Order());
+    }
+
+    // Four are more than may be marked. The customer of the fourth has just paid again.
+    [Fact]
+    public async Task FourLostPaymentsGoOnHoldAlsoWhileOneInvoiceHasAPaymentWaiting()
+    {
+        await using var server = CreateServerTester(newDb: true);
+        var listener = await StartAsync(server);
+        await SaveAsync(server, Enumerable.Range(1, 4).Select(n => Invoice(server, n, "Settled", 2, anotherOneWaitsForHours: n == 4 ? 0 : null)).ToArray());
+        var group = server.PayTester.GetService<ZanoConfiguration>().GroupByWallet().Single(g => g.CryptoCodes.Contains("ZANO"));
+        var rpc = server.PayTester.GetService<ZanoRpcProvider>();
+        using var client = new HttpClient(new WithoutTheLostPayments());
+        var endpoint = new JsonRpcClient(new Uri("http://zano.invalid"), client);
+        rpc.WalletRpcClients = rpc.WalletRpcClients.Keys.ToImmutableDictionary(code => code, _ => endpoint);
+        rpc.DaemonRpcClients = rpc.WalletRpcClients;
+        foreach (var code in group.CryptoCodes)
+        {
+            rpc.Summaries[code] = new ZanoRpcProvider.ZanoSummary { Synced = true, WalletAvailable = true, WalletHeight = 1000, CurrentHeight = 1000 };
+        }
+
+        for (var poll = 0; poll < 5; poll++)
+        {
+            await listener.UpdateAllPaymentStatesForWalletGroupAsync(group, TestContext.Current.CancellationToken);
+        }
+
+        var invoices = await server.PayTester.GetService<InvoiceRepository>().GetInvoices(
+            new InvoiceQuery { InvoiceId = Enumerable.Range(1, 4).Select(n => $"invoice-{n}").ToArray() }, TestContext.Current.CancellationToken);
+        var lost = invoices.OrderBy(i => i.Id).Select(i => i.GetPayments(false).Single(p => p.Status != PaymentStatus.Processing)).ToArray();
+        Assert.Equal([Tx(1), Tx(2), Tx(3), Tx(4)], lost.Select(p => p.Id.Split('#')[0]));
+        Assert.All(lost, p => Assert.Equal(PaymentStatus.Settled, p.Status));
+        Assert.All(lost, p => Assert.NotNull(p.Details["heldAt"]));
+    }
+
+    private static string Tx(int n) => n.ToString("x64");
+    private static string Pid(int n) => (0xabcdef0000000000UL + (ulong)n).ToString("x16");
+
+    private static async Task<ZanoListener> StartAsync(ServerTester server)
+    {
+        await server.StartAsync();
+        var services = server.PayTester.GetService<IEnumerable<IHostedService>>();
+        await services.OfType<ZanoSummaryUpdaterHostedService>().Single().StopAsync(TestContext.Current.CancellationToken);
+        var listener = services.OfType<ZanoListener>().Single();
+        await listener.StopAsync(TestContext.Current.CancellationToken);
+        return listener;
+    }
+
+    private static async Task SaveAsync(ServerTester server, params InvoiceData[] invoices)
+    {
+        using var db = server.PayTester.GetService<InvoiceRepository>().DbContextFactory.CreateContext();
+        db.Invoices.AddRange(invoices);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        // A poll before the listener stopped may have remembered an empty selection.
+        server.PayTester.GetService<IEnumerable<IHostedService>>().OfType<ZanoListener>().Single()
+            .ForgetSelection(server.PayTester.GetService<ZanoConfiguration>().GroupByWallet().Single(g => g.CryptoCodes.Contains("ZANO")));
+    }
+
+    private static InvoiceData Invoice(ServerTester server, int n, string status, int settledHoursAgo, int? anotherOneWaitsForHours)
+    {
+        var handler = (ZanoPaymentMethodHandler)server.PayTester.GetService<PaymentMethodHandlerDictionary>()[Method];
+        var settled = DateTimeOffset.UtcNow.AddHours(-settledHoursAgo);
+        var entity = new InvoiceEntity { InvoiceTime = settled.AddHours(-1), Currency = "ZANO", Price = 1m, SpeedPolicy = Client.Models.SpeedPolicy.MediumSpeed };
+        entity.AddRate(new("ZANO", "ZANO"), 1m);
+        entity.SetPaymentPrompt(Method, new PaymentPrompt
+        {
+            Currency = "ZANO",
+            Divisibility = 12,
+            Destination = $"iZ{Pid(n)}",
+            Details = JToken.FromObject(new ZanoOnChainPaymentMethodDetails { PaymentId = Pid(n), AssetId = ZanoAssets.NativeAssetId }, handler.Serializer)
+        });
+        var invoice = new InvoiceData { Id = $"invoice-{n}", Status = status, ExceptionStatus = "", Payments = [Payment(n, PaymentStatus.Settled, settled)] };
+        if (anotherOneWaitsForHours is { } hours)
+        {
+            invoice.Payments.Add(Payment(100 + n, PaymentStatus.Processing, DateTimeOffset.UtcNow.AddHours(-hours)));
+        }
+        invoice.SetBlob(entity);
+        return invoice;
+
+        PaymentData Payment(int tx, PaymentStatus paymentStatus, DateTimeOffset created) => new()
+        {
+            Id = $"{Tx(tx)}#{Pid(n)}",
+            Created = created,
+            PaymentMethodId = Method.ToString(),
+            Status = paymentStatus,
+            Currency = "ZANO",
+            Amount = 1m,
+            Blob2 = new JObject
+            {
+                ["details"] = JToken.FromObject(new ZanoPaymentData
+                {
+                    TransactionId = Tx(tx),
+                    PaymentId = Pid(n),
+                    AssetId = ZanoAssets.NativeAssetId,
+                    BlockHeight = paymentStatus == PaymentStatus.Settled ? 985 : 0,
+                    SettledAt = paymentStatus == PaymentStatus.Settled ? created.ToUnixTimeSeconds() : null
+                }, handler.Serializer)
+            }.ToString()
+        };
+    }
+
+    // Wallet and daemon on the same chain. They know an older transfer and the payments that
+    // wait, but none of the settled ones.
+    private sealed class WithoutTheLostPayments : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var payload = JObject.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            var tx = payload["params"]?.Value<string>("tx_hash");
+            object body = payload.Value<string>("method") switch
+            {
+                "get_recent_txs_and_info2" => new { result = new { transfers = new[] { new { tx_hash = AnchorTx, height = 985 } }, total_transfers = 1, last_item_index = 0 } },
+                "get_bulk_payments" => new { result = new { } },
+                "get_tx_details" when tx == AnchorTx => new { result = new { status = "OK", tx_info = new { id = tx, keeper_block = 985 } } },
+                "get_tx_details" when tx == Tx(104) => new { result = new { status = "OK", tx_info = new { id = tx, keeper_block = -1 } } },
+                "get_tx_details" => new { error = new { code = -14, message = "tx is not found" } },
+                var method => throw new InvalidOperationException($"Unexpected RPC {method}.")
+            };
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JObject.FromObject(body).ToString(), Encoding.UTF8, "application/json") };
+        }
+    }
+}
