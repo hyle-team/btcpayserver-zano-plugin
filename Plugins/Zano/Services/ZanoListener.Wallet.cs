@@ -217,11 +217,12 @@ namespace BTCPayServer.Plugins.Zano.Services
         // The daemon has these payments in a block, the wallet has read it and does not count
         // them. Their status changes only when they had settled before: then they become
         // Unaccounted, as a Bitcoin payment does that was accepted without confirmations and is
-        // replaced. LossLimit applies here too, because a wrong wallet counts none of them. It is
-        // counted apart from lost payments: there the reason is a wrong daemon, and the one must
-        // not use up the limit of the other. Beyond the limit the status stays,
-        // unless the invoice is still open: there the payment waits for the wallet, so that it
-        // cannot complete the invoice. The shop is told in any case.
+        // replaced. LossLimit applies here too, because a wrong wallet counts none of them. A
+        // transaction counts once, however many invoices it pays. Lost payments have a limit of
+        // their own: there the reason is a wrong daemon, and the one must not use up the other.
+        // Beyond the limit the status stays, unless the invoice is still open: there the payment
+        // waits for the wallet, so that it cannot complete the invoice. The shop is told in any
+        // case.
         private void TellAboutRefusedPayments(
             ZanoWalletCheck wallet, List<CryptoScanContext> perCrypto, bool allPaymentsLoaded, HashSet<string> unsaved,
             List<(PaymentEntity Payment, InvoiceEntity Invoice)> updated, ZanoReconciliationStats stats, DateTimeOffset now)
@@ -233,7 +234,9 @@ namespace BTCPayServer.Plugins.Zano.Services
             var handlers = perCrypto.ToDictionary(ctx => ctx.CryptoCode, ctx => ctx.Handler, StringComparer.OrdinalIgnoreCase);
             var recentlyRefused = perCrypto
                 .SelectMany(ctx => ctx.ExpandedInvoices.SelectMany(i => i.ExistingPayments).Select(p => ctx.Handler.ParsePaymentDetails(p.Details)))
-                .Count(details => details is { NotCounted: not null } && WentMissingRecently(details, now));
+                .Where(details => details != null && WasRefusedRecently(details, now))
+                .Select(details => details.TransactionId)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var (key, cryptoCode, invoice, payment, blockHeight, counted, sameKey) in wallet.Refused)
             {
                 // A payment this pass did not load could be lost too.
@@ -243,12 +246,12 @@ namespace BTCPayServer.Plugins.Zano.Services
                 }
                 var handler = handlers[cryptoCode];
                 var details = handler.ParsePaymentDetails(payment.Details);
-                if (payment.Status == PaymentStatus.Settled && recentlyRefused < LossLimit)
+                if (payment.Status == PaymentStatus.Settled && (recentlyRefused.Count < LossLimit || recentlyRefused.Contains(details.TransactionId)))
                 {
-                    recentlyRefused++;
+                    recentlyRefused.Add(details.TransactionId);
                     stats.Unaccounted++;
                     payment.Status = PaymentStatus.Unaccounted;
-                    details.UnaccountedAt = now.ToUnixTimeSeconds();
+                    details.RefusedAt = now.ToUnixTimeSeconds();
                 }
                 else if (payment.Status == PaymentStatus.Settled && invoice.Status != InvoiceStatus.Settled)
                 {

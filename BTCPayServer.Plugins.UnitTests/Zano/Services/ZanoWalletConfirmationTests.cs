@@ -772,6 +772,50 @@ public class ZanoWalletConfirmationTests
         Assert.NotNull(Details(other).NotCounted);
     }
 
+    [Fact]
+    public async Task ATransactionCountsOnceTowardTheLimit()
+    {
+        var invoices = Enumerable.Range(1, ZanoListener.LossLimit + 3).Select(OfAnOlderVersion).ToArray();
+        foreach (var invoice in invoices[..^1])
+        {
+            SetDetail(invoice, "transactionId", Tx(50));
+        }
+        var listener = new PassListener(new FakeRpc(), invoices);
+        listener.Endpoints.DaemonKnows.UnionWith([.. invoices.Select(TxOf), Tx(50)]);
+
+        await listener.PollAsync(Checks);
+
+        AssertStatus(PaymentStatus.Unaccounted, invoices);
+        Assert.Equal(invoices.Length, listener.Sent.Count);
+    }
+
+    // The right wallet is connected again and counts them. That makes no room for others within
+    // the hour, and it does not turn them into losses.
+    [Fact]
+    public async Task ARefusalCountsForAnHourAlsoWhenTheWalletCountsThePaymentSince()
+    {
+        var invoices = Enumerable.Range(1, ZanoListener.LossLimit + 1).Select(OfAnOlderVersion).ToArray();
+        var (first, last) = (invoices[..^1], invoices[^1]);
+        var listener = new PassListener(new FakeRpc(), first);
+        listener.Endpoints.DaemonKnows.UnionWith(invoices.Select(TxOf));
+        await listener.PollAsync(Checks);
+        AssertStatus(PaymentStatus.Unaccounted, first);
+        listener.Endpoints.WalletStillLists.UnionWith(first.Select(TxOf));
+        await listener.PollAsync(1);
+        AssertStatus(PaymentStatus.Settled, first);
+        Assert.All(first, i => Assert.Null(Details(i).NotCounted));
+
+        listener.Scanned = invoices;
+        await listener.PollAsync(Checks);
+        AssertStatus(PaymentStatus.Settled, invoices);
+        Assert.NotNull(Details(last).NotCounted);
+
+        var gone = Enumerable.Range(invoices.Length + 1, ZanoListener.LossLimit).Select(n => Invoice(n, InvoiceStatus.Settled, PaymentStatus.Settled)).ToArray();
+        listener.Scanned = [.. invoices, .. gone];
+        await listener.PollAsync(Checks);
+        AssertStatus(PaymentStatus.Unaccounted, gone);
+    }
+
     // The notice on the page of the invoice goes away whenever the wallet counts the payment.
     // Beyond the limit that is a settled payment, which is watched for 48 hours otherwise.
     [Fact]
@@ -995,7 +1039,11 @@ public class ZanoWalletConfirmationTests
         var zano = Invoice(100, InvoiceStatus.Processing, PaymentStatus.Processing);
         var rpc = new FakeRpc
         {
-            StillListedAsset = AssetId(code), WalletAmountsOfAssetsMissing = true, WalletReceipts = [Receipt(100)], WatchOnly = true, WalletOutputs = [(0, 1, Tx(100), One)]
+            StillListedAsset = AssetId(code),
+            WalletAmountsOfAssetsMissing = true,
+            WalletReceipts = [Receipt(100)],
+            WatchOnly = true,
+            WalletOutputs = [(0, 1, Tx(100), One)]
         };
         rpc.DaemonKnows.UnionWith(invoices.Select(TxOf));
         rpc.WalletStillLists.UnionWith(invoices.Select(TxOf));

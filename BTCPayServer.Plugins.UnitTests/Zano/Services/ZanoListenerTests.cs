@@ -617,6 +617,14 @@ namespace BTCPayServer.Plugins.UnitTests.Zano.Services
             refused.NotCounted = null;
             ZanoListener.RefreshReconciliationActive(refused, PaymentStatus.Settled, now.AddDays(-60), now);
             Assert.False(refused.ReconciliationActive);
+
+            // It counts toward the limit for an hour, so it has to be loaded.
+            refused.RefusedAt = now.AddMinutes(-59).ToUnixTimeSeconds();
+            ZanoListener.RefreshReconciliationActive(refused, PaymentStatus.Settled, now.AddDays(-60), now);
+            Assert.True(refused.ReconciliationActive);
+            refused.RefusedAt = now.AddMinutes(-61).ToUnixTimeSeconds();
+            ZanoListener.RefreshReconciliationActive(refused, PaymentStatus.Settled, now.AddDays(-60), now);
+            Assert.False(refused.ReconciliationActive);
         }
 
         // The JSONB containment predicate used by selection must match what the blob

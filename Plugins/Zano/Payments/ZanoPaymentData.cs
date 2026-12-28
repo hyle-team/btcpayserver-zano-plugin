@@ -48,6 +48,11 @@ namespace BTCPayServer.Plugins.Zano.Payments
         // Bounds how long an Unaccounted row stays eligible for daemon recovery.
         public long? UnaccountedAt { get; set; }
 
+        // Unix seconds when the payment last left Settled because the wallet does not count it.
+        // It counts toward the limit for such payments for a while (see ZanoListener.LossWindow),
+        // also when the wallet has counted it since.
+        public long? RefusedAt { get; set; }
+
         // Unix seconds when this settled payment was put on hold: it went missing, and so did
         // more others than ZanoListener.LossLimit allows. While this is set the payment is
         // never marked Unaccounted, whatever becomes of the others. Cleared when the daemon

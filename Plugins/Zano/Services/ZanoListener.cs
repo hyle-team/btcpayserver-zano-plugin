@@ -1069,7 +1069,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                     {
                         missing.Add((ctx, invoice, payment, details));
                     }
-                    else if (details.NotCounted is null && WentMissingRecently(details, now))
+                    else if (WentMissingRecently(details, now))
                     {
                         lostEarlier++;
                     }
@@ -1589,7 +1589,7 @@ namespace BTCPayServer.Plugins.Zano.Services
             {
                 return false;
             }
-            if (WentMissingRecently(details, now) || WasAlertedRecently(details, now)
+            if (WentMissingRecently(details, now) || WasRefusedRecently(details, now) || WasAlertedRecently(details, now)
                 || (details.MissingPollCount > 0 && status == PaymentStatus.Settled && details.HeldAt is null))
             {
                 return true;
@@ -1963,6 +1963,9 @@ namespace BTCPayServer.Plugins.Zano.Services
 
         private static bool WentMissingRecently(ZanoPaymentData details, DateTimeOffset now)
             => now - DateTimeOffset.FromUnixTimeSeconds(new[] { details.UnaccountedAt, details.HeldAt, details.HoldEndedAt }.Max() ?? 0) < LossWindow;
+
+        private static bool WasRefusedRecently(ZanoPaymentData details, DateTimeOffset now)
+            => details.RefusedAt is { } at && now - DateTimeOffset.FromUnixTimeSeconds(at) < LossWindow;
 
         // The daemon or the wallet lists the payment again.
         private void EndHold(ZanoPaymentData details, InvoiceEntity invoice, DateTimeOffset now)
@@ -2461,6 +2464,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                 details.SettledAt = oldDetails?.SettledAt
                     ?? (status == PaymentStatus.Settled ? UtcNow.ToUnixTimeSeconds() : null);
                 details.UnaccountedAt = oldDetails?.UnaccountedAt;
+                details.RefusedAt = oldDetails?.RefusedAt;
                 details.LossEpisode = oldDetails?.LossEpisode ?? 0;
                 details.RegressionEpisode = oldDetails?.RegressionEpisode ?? 0;
                 details.PendingAlerts = oldDetails?.PendingAlerts;

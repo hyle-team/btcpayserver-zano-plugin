@@ -512,7 +512,7 @@ internal static class ZanoPassFixture
                     body = new { result = new { @in = found[false], @out = found[true] } };
                     break;
                 case "get_outputs":
-                    body = new { result = new { outputs = WalletOutputs.Select((o, i) => new
+                    var outputs = WalletOutputs.Select((o, i) => new
                     {
                         out_id = o.Id,
                         pub_key = o.Key.ToString("x64"),
@@ -521,7 +521,8 @@ internal static class ZanoPassFixture
                         spent_height = WalletSpent.Contains(o.Id) ? AnchorHeight : 0,
                         amount = o.Amount,
                         asset_id = ZanoAssets.NativeAssetId
-                    }) } };
+                    });
+                    body = new { result = new { outputs } };
                     break;
                 case "make_integrated_address":
                     if (AddressError != null)
