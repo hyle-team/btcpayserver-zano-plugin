@@ -302,17 +302,21 @@ public class ZanoReorganizationTests
         AssertStatus(PaymentStatus.Processing, invoice);
     }
 
-    // The daemon is on a short fork, and the wallet has not read the payment's block yet.
-    [Fact]
-    public async Task AWalletThatIsBehindSaysNothingAboutTheBlock()
+    // The daemon is on a short fork, and the wallet has not read the payment's block yet, or does
+    // not say how far it is.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AWalletThatIsBehindSaysNothingAboutTheBlock(bool saysHowFarItIs)
     {
         var (listener, invoice) = Settled(1);
         ReplaceBlocks(listener);
-        listener.Endpoints.WalletReadUpTo = Details(invoice).BlockHeight - 1;
+        var block = Details(invoice).BlockHeight;
+        listener.Endpoints.WalletReadUpTo = saysHowFarItIs ? block - 1 : 0;
         await listener.PollAsync(30);
         Assert.Empty(listener.Updated);
 
-        listener.Endpoints.WalletReadUpTo++;
+        listener.Endpoints.WalletReadUpTo = block;
         await listener.PollAsync(Checks - 1);
         AssertStatus(PaymentStatus.Settled, invoice);
         await listener.PollAsync(1);
