@@ -14,14 +14,15 @@ using Microsoft.Extensions.Logging;
 
 namespace BTCPayServer.Plugins.Zano.Services
 {
-    // A payment that the wallet still has to confirm. Confirmations is what it needs to settle,
-    // null when the wallet has counted it before. Told: the shop already heard that the wallet
-    // does not count it.
-    internal readonly record struct ZanoOpenPayment(string InvoiceId, string TransactionId, string PaymentId, long? Confirmations, bool Told = false);
+    // A payment that the wallet still has to confirm. Confirmations is how many it has when the
+    // outputs of a watch-only wallet decide about it. Told: the shop already heard that the
+    // wallet does not count it.
+    internal readonly record struct ZanoOpenPayment(string InvoiceId, string TransactionId, string PaymentId, long Confirmations, bool Told = false);
 
     // A recorded payment that the wallet does not count, or only Counted (atomic units) of it.
-    // SameKey: because an earlier output has the same key.
-    internal sealed record ZanoRefusedPayment(string Key, string CryptoCode, InvoiceEntity Invoice, PaymentEntity Payment, decimal Counted, bool SameKey);
+    // BlockHeight: where the daemon has it. SameKey: because an earlier output has the same key.
+    internal sealed record ZanoRefusedPayment(
+        string Key, string CryptoCode, InvoiceEntity Invoice, PaymentEntity Payment, long BlockHeight, decimal Counted, bool SameKey);
 
     // What is remembered about a wallet between polls. In memory only: a restart starts the
     // counting again, which delays a message by PollsToBeSure polls and changes nothing else.
@@ -73,21 +74,27 @@ namespace BTCPayServer.Plugins.Zano.Services
         private const int MethodNotFoundRpcErrorCode = -32601;
 
         private readonly ZanoWalletMemory _memory;
-        private readonly bool _mayRefuse;
         private readonly HashSet<string> _asked = new(StringComparer.OrdinalIgnoreCase);
 
         internal ZanoWalletCheck(ZanoWalletLedger ledger, ZanoWalletMemory memory, bool mayRefuse)
         {
             Ledger = ledger;
             _memory = memory;
-            _mayRefuse = mayRefuse;
+            MayRefuse = mayRefuse;
         }
 
         // Null when nothing had to be asked, or the wallet did not answer.
         public ZanoWalletLedger Ledger { get; }
         public List<ZanoRefusedPayment> Refused { get; } = [];
 
-        // mayRefuse: false when this poll cannot tell that the wallet leaves out a payment.
+        // False when this poll cannot tell that the wallet leaves out a payment.
+        public bool MayRefuse { get; }
+
+        // Whether the wallet's word on a payment in this block stands: nothing that comes before
+        // it can change any more.
+        public bool IsFinal(long blockHeight)
+            => MayRefuse && Ledger.Height >= blockHeight + ZanoWalletLedger.SafeDepth && (!Ledger.WatchOnly || Ledger.Outputs != null);
+
         public static async Task<ZanoWalletCheck> StartAsync(
             JsonRpcClient walletRpcClient, ZanoWalletMemory memory, IReadOnlyCollection<ZanoOpenPayment> payments, IReadOnlyCollection<ZanoTransfer> rows, bool mayRefuse,
             DateTimeOffset now, ILogger logger, CancellationToken budget, CancellationToken cancellationToken)
@@ -106,7 +113,7 @@ namespace BTCPayServer.Plugins.Zano.Services
             try
             {
                 var ledger = await ZanoWalletLedger.ReadAsync(walletRpcClient, paymentIds, rows, budget);
-                if (payments.Any(p => p.Confirmations is { } confirmations && ledger.NeedsOutputs(p.TransactionId, p.PaymentId, confirmations)
+                if (payments.Any(p => ledger.NeedsOutputs(p.TransactionId, p.PaymentId, p.Confirmations)
                                       && (!p.Told || now - memory.OutputsReadAt >= ToldPaymentsInterval)))
                 {
                     await ReadOutputsAsync(walletRpcClient, ledger, memory, now, logger, budget, cancellationToken);
@@ -129,7 +136,7 @@ namespace BTCPayServer.Plugins.Zano.Services
         public ZanoWalletAnswer Ask(
             string key, string cryptoCode, InvoiceEntity invoice, PaymentEntity payment, ZanoPaymentData details, string assetId, decimal amount, long blockHeight)
         {
-            if (Ledger is null || IsSettledWithAnotherWallet(payment))
+            if (Ledger is null)
             {
                 return ZanoWalletAnswer.Open;
             }
@@ -139,10 +146,11 @@ namespace BTCPayServer.Plugins.Zano.Services
                 StartCountAgain(key);
             }
             // Once per poll, also for a payment that is looked at twice.
-            else if (answer == ZanoWalletAnswer.NotCounted && _mayRefuse && payment != null && details.NotCounted is null && _asked.Add(key)
+            else if (answer == ZanoWalletAnswer.NotCounted && MayRefuse && payment != null && _asked.Add(key)
                      && _memory.CountNotCounted(key) >= PollsToBeSure)
             {
-                Refused.Add(new ZanoRefusedPayment(key, cryptoCode, invoice, payment, counted, Ledger.Outputs?.RepeatedAmount(details.TransactionId, assetId) > 0));
+                Refused.Add(new ZanoRefusedPayment(key, cryptoCode, invoice, payment, blockHeight, counted,
+                    Ledger.Outputs?.RepeatedAmount(details.TransactionId, assetId) > 0));
             }
             return answer;
         }
@@ -166,15 +174,19 @@ namespace BTCPayServer.Plugins.Zano.Services
             }
             try
             {
-                ledger.Outputs = await ZanoWalletOutputs.ReadAsync(walletRpcClient, budget);
+                ledger.Outputs = await ZanoWalletOutputs.ReadAsync(walletRpcClient, ledger.Transactions, budget);
                 memory.OutputsReadAt = now;
                 memory.OutputsFailures = 0;
                 memory.NoOutputsUntil = default;
                 if (ledger.Outputs.Removed > 0 && memory.IsFirst("removed"))
                 {
                     logger.LogWarning(
-                        "Zano: the watch-only wallet has removed {Count} spent outputs from its list. A payment that has the same key as one of them cannot be recognized. To keep them, start simplewallet with --concise-mode 0 and let it read the chain again (--resync-and-exit)",
+                        "Zano: the watch-only wallet has removed {Count} spent outputs from its list. A payment that has the same key as one of them cannot be recognized. Look at large payments in the wallet that can spend. Started with --concise-mode 0, the watch-only wallet keeps its outputs from then on",
                         ledger.Outputs.Removed);
+                }
+                foreach (var transactionId in ledger.NotShown.Where(tx => memory.IsFirst($"not shown {tx}")))
+                {
+                    logger.LogWarning("Zano: the watch-only wallet counts the payment {Tx}, but its list of outputs does not show it. It settles when it does", transactionId);
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

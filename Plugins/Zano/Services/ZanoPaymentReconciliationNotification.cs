@@ -82,7 +82,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                         $"(tx {Short(n.TransactionId)}, unconfirmed) and is back in accounting as {n.RestoredStatus}.",
                     Kind.NotCounted =>
                         NotCountedText($"of {n.Amount} on invoice {n.InvoiceId} (tx {Short(n.TransactionId)})", n.Counted, n.NotCountedReason,
-                            $" The invoice is {InvoiceState(n)}, the payment {n.RestoredStatus}."),
+                            $" The invoice is {n.InvoiceStatus}, the payment {n.RestoredStatus}."),
                     Kind.CountedLater =>
                         $"The connected wallet now counts the Zano payment on invoice {n.InvoiceId} (tx {Short(n.TransactionId)}, height {n.BlockHeight}, {n.Confirmations} conf). The payment is {n.RestoredStatus}.",
                     _ => $"Zano reconciliation event on invoice {n.InvoiceId}."

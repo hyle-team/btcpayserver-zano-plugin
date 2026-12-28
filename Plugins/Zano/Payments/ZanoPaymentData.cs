@@ -18,6 +18,10 @@ namespace BTCPayServer.Plugins.Zano.Payments
         // only while it equals BlockHeight: in another block the wallet is asked again.
         public long? WalletHeight { get; set; }
 
+        // The wallet counted it there when the block was deep enough to stay. From then on the
+        // wallet is not asked about this payment any more.
+        public bool WalletFinal { get; set; }
+
         // The shop was told that its wallet does not count this payment, although it is in a
         // block. Null again as soon as the wallet counts it.
         public ZanoNotCounted NotCounted { get; set; }

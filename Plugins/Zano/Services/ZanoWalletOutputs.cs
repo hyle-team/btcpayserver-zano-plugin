@@ -21,9 +21,13 @@ namespace BTCPayServer.Plugins.Zano.Services
     // the keys are kept.
     internal sealed class ZanoWalletOutputs
     {
+        private readonly IReadOnlySet<string> _transactions;
+        private readonly Dictionary<string, decimal> _amounts = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, decimal> _repeated = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<(UInt128, UInt128)> _keys = [];
         private long _lastId = -1;
+
+        private ZanoWalletOutputs(IReadOnlySet<string> transactions) => _transactions = transactions;
 
         public int Count { get; private set; }
 
@@ -31,16 +35,22 @@ namespace BTCPayServer.Plugins.Zano.Services
         // of a removed one is not noticed.
         public long Removed => _lastId + 1 - Count;
 
-        // How much of an asset this transaction brought in outputs whose key came before.
+        // How much of an asset this transaction brought. Only for the transactions that were
+        // named when the list was read.
+        public decimal AmountOf(string transactionId, string assetId)
+            => _amounts.GetValueOrDefault($"{transactionId}#{assetId}");
+
+        // How much of it in outputs whose key came before.
         public decimal RepeatedAmount(string transactionId, string assetId)
             => _repeated.GetValueOrDefault($"{transactionId}#{assetId}");
 
-        public static Task<ZanoWalletOutputs> ReadAsync(JsonRpcClient walletRpcClient, CancellationToken cancellationToken)
-            => walletRpcClient.ReadCommandAsync("get_outputs", JsonRpcClient.NoRequestModel.Instance, ParseAsync, cancellationToken);
+        public static Task<ZanoWalletOutputs> ReadAsync(JsonRpcClient walletRpcClient, IReadOnlySet<string> transactions, CancellationToken cancellationToken)
+            => walletRpcClient.ReadCommandAsync("get_outputs", JsonRpcClient.NoRequestModel.Instance,
+                (reader, token) => ParseAsync(reader, transactions, token), cancellationToken);
 
-        internal static async Task<ZanoWalletOutputs> ParseAsync(JsonReader reader, CancellationToken cancellationToken)
+        internal static async Task<ZanoWalletOutputs> ParseAsync(JsonReader reader, IReadOnlySet<string> transactions, CancellationToken cancellationToken)
         {
-            var outputs = new ZanoWalletOutputs();
+            var outputs = new ZanoWalletOutputs(transactions);
             Expect(reader, JsonToken.StartObject);
             while (await NextPropertyAsync(reader, cancellationToken) is { } name)
             {
@@ -96,11 +106,15 @@ namespace BTCPayServer.Plugins.Zano.Services
             }
             _lastId = (long)id;
             Count++;
+            var entry = $"{transactionId}#{assetId}";
+            if (_transactions.Contains(transactionId))
+            {
+                _amounts[entry] = _amounts.GetValueOrDefault(entry) + amount.Value;
+            }
             var parsed = ParseKey(key);
             if (parsed != default && !_keys.Add(parsed))
             {
-                var repeated = $"{transactionId}#{assetId}";
-                _repeated[repeated] = _repeated.GetValueOrDefault(repeated) + amount.Value;
+                _repeated[entry] = _repeated.GetValueOrDefault(entry) + amount.Value;
             }
         }
 

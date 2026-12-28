@@ -130,6 +130,7 @@ internal static class ZanoPassFixture
                 AssetId = ZanoAssets.NativeAssetId,
                 BlockHeight = AnchorHeight,
                 WalletHeight = recordedStatus == PaymentStatus.Settled ? AnchorHeight : null,
+                WalletFinal = recordedStatus == PaymentStatus.Settled,
                 MissingPollCount = missingPolls,
                 SettledAt = recordedStatus == PaymentStatus.Settled ? DateTimeOffset.UtcNow.ToUnixTimeSeconds() : null
             }, serializer)

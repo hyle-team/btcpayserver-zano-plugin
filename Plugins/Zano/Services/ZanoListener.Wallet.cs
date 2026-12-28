@@ -33,17 +33,22 @@ namespace BTCPayServer.Plugins.Zano.Services
         {
             var memory = _walletMemory.GetOrAdd(walletKey, _ => new ZanoWalletMemory());
             var now = UtcNow;
-            var walletHeight = _zanoRpcProvider.Summaries.TryGetValue(walletCryptoCode.ToUpperInvariant(), out var summary) ? summary.WalletHeight : 0;
             var recorded = perCrypto
                 .SelectMany(ctx => ctx.ExpandedInvoices.SelectMany(i => i.ExistingPayments.Select(p =>
                     (Key: WorkKey(ctx.CryptoCode, i.Invoice.Id, p.Id), i.Invoice, Payment: p, Details: ctx.Handler.ParsePaymentDetails(p.Details)))))
-                .Where(p => p.Details != null && NeedsWallet(p.Payment, p.Details, walletHeight, now))
+                .Where(p => p.Details != null && NeedsWallet(p.Payment, p.Details, now))
                 .ToList();
             memory.Retain(recorded.Select(p => p.Key).ToHashSet(StringComparer.OrdinalIgnoreCase));
 
+            // The outputs of a watch-only wallet decide twice: when a payment has its confirmations,
+            // and when nothing can come before it any more. They may have been read earlier, for
+            // another payment. That does not replace either of the two.
             var payments = recorded
                 .Select(p => new ZanoOpenPayment(p.Invoice.Id, p.Details.TransactionId, p.Details.PaymentId,
-                    IsCountedInItsBlock(p.Details) ? null : ConfirmationsRequired(p.Details, p.Invoice.SpeedPolicy), p.Details.NotCounted != null))
+                    p.Payment.Status == PaymentStatus.Settled && IsCountedInItsBlock(p.Details)
+                        ? ZanoWalletLedger.SafeDepth + 1
+                        : ConfirmationsRequired(p.Details, p.Invoice.SpeedPolicy),
+                    p.Details.NotCounted != null))
                 .Concat(transfers.Where(t => t.Kind is ZanoLookupKind.New or ZanoLookupKind.Late)
                     .Select(t => new ZanoOpenPayment(t.Match.Invoice.Id, t.Candidate.TxHash, t.Candidate.PaymentId, ConfirmationsRequired(new ZanoPaymentData
                     {
@@ -61,10 +66,9 @@ namespace BTCPayServer.Plugins.Zano.Services
         // All payments that are not settled, and settled ones until the wallet has counted them
         // in a block that is deep enough to stay. That covers what settled without the wallet:
         // payments accepted without confirmations, and those of older versions.
-        private static bool NeedsWallet(PaymentEntity payment, ZanoPaymentData details, long walletHeight, DateTimeOffset now)
+        private static bool NeedsWallet(PaymentEntity payment, ZanoPaymentData details, DateTimeOffset now)
             => payment.Status != PaymentStatus.Settled
-               || (NeedsReconciliation(payment.Status, details, payment.ReceivedTime, now)
-                   && (!IsCountedInItsBlock(details) || walletHeight < details.BlockHeight + ZanoWalletLedger.SafeDepth));
+               || (!(details.WalletFinal && IsCountedInItsBlock(details)) && NeedsReconciliation(payment.Status, details, payment.ReceivedTime, now));
 
         private static bool IsCountedInItsBlock(ZanoPaymentData details)
             => details.BlockHeight > 0 && details.WalletHeight == details.BlockHeight;
@@ -72,13 +76,13 @@ namespace BTCPayServer.Plugins.Zano.Services
         // Whether the daemon has to say in which block a settled payment is now: the wallet has not
         // counted it in the block on record, or no longer lists it there.
         private static bool IsPlacementOpen(ZanoWalletCheck wallet, PaymentEntity payment, ZanoPaymentData details, DateTimeOffset now)
-            => wallet.Ledger is { } ledger && NeedsWallet(payment, details, ledger.Height, now) && !wallet.IsSettledWithAnotherWallet(payment)
+            => wallet.Ledger is { } ledger && NeedsWallet(payment, details, now) && !wallet.IsSettledWithAnotherWallet(payment)
                && !(IsCountedInItsBlock(details) && ledger.ListedAt(details.TransactionId, details.PaymentId) == details.BlockHeight);
 
-        // Settled payments that the wallet counts in the block on record. The daemon proved that
+        // The wallet's word on settled payments in the block on record. The daemon proved that
         // block when they settled, so it is not asked for this. After an update that is every
         // payment of the last two days, because older versions did not ask the wallet.
-        private void StoreCountedPayments(
+        private void StoreWalletAnswers(
             ZanoWalletCheck wallet, List<CryptoScanContext> perCrypto, List<(PaymentEntity Payment, InvoiceEntity Invoice)> updated, DateTimeOffset now)
         {
             if (wallet.Ledger is not { } ledger)
@@ -88,28 +92,46 @@ namespace BTCPayServer.Plugins.Zano.Services
             foreach (var (ctx, invoice, payment) in perCrypto.SelectMany(ctx => ctx.ExpandedInvoices.SelectMany(i => i.ExistingPayments.Select(p => (ctx, i.Invoice, p)))))
             {
                 if (payment.Status != PaymentStatus.Settled || ctx.Handler.ParsePaymentDetails(payment.Details) is not { } details
-                    || !NeedsWallet(payment, details, ledger.Height, now))
+                    || !NeedsWallet(payment, details, now))
                 {
                     continue;
                 }
                 var assetId = ZanoOnChainPaymentMethodDetails.ResolveAssetId(ctx.Handler.Network, details.AssetId);
                 var amount = AtomicAmount(ctx.Handler, invoice, payment);
-                if (IsToldAndStillNotCounted(wallet, details, assetId, amount)
-                    || ledger.Ask(details.TransactionId, details.PaymentId, assetId, amount, details.BlockHeight).Answer != ZanoWalletAnswer.Counted)
+                if (IsToldAndStillNotCounted(wallet, details, assetId, amount))
                 {
                     continue;
                 }
-                wallet.StartCountAgain(WorkKey(ctx.CryptoCode, invoice.Id, payment.Id));
-                if (IsCountedInItsBlock(details))
+                var answer = ledger.Ask(details.TransactionId, details.PaymentId, assetId, amount, details.BlockHeight).Answer;
+                if (answer == ZanoWalletAnswer.Counted)
+                {
+                    wallet.StartCountAgain(WorkKey(ctx.CryptoCode, invoice.Id, payment.Id));
+                    if (IsCountedInItsBlock(details) && !wallet.IsFinal(details.BlockHeight))
+                    {
+                        continue;
+                    }
+                    ApplyWalletAnswer(wallet, invoice, details, answer, payment.Status, now);
+                }
+                else if (answer == ZanoWalletAnswer.NotCounted && IsTakenBack(wallet, payment, details))
+                {
+                    // The daemon has to say now where the payment is, and the wallet decides again.
+                    details.WalletHeight = null;
+                }
+                else
                 {
                     continue;
                 }
-                ApplyWalletAnswer(invoice, details, ZanoWalletAnswer.Counted, payment.Status, now);
                 RefreshReconciliationActive(details, payment.Status, payment.ReceivedTime, now);
                 payment.Details = JToken.FromObject(details, ctx.Handler.Serializer);
                 updated.Add((payment, invoice));
             }
         }
+
+        // Whether the wallet counted this payment and does not any more, because another block of
+        // the same height has replaced the one on record. One that waits again is asked about in
+        // its next block.
+        private static bool IsTakenBack(ZanoWalletCheck wallet, PaymentEntity payment, ZanoPaymentData details)
+            => wallet.MayRefuse && IsCountedInItsBlock(details) && !wallet.Ledger.IsWaiting(details.TransactionId) && !wallet.IsSettledWithAnotherWallet(payment);
 
         // What BTCPay recorded, in the units of the wallet.
         private static decimal AtomicAmount(ZanoPaymentMethodHandler handler, InvoiceEntity invoice, PaymentEntity payment)
@@ -118,7 +140,9 @@ namespace BTCPayServer.Plugins.Zano.Services
         // The shop knows that the wallet does not count this payment. The daemon is not asked
         // about it any more. As soon as the wallet counts it, it goes on as usual.
         private static bool IsToldAndStillNotCounted(ZanoWalletCheck wallet, ZanoPaymentData details, string assetId, decimal amount)
-            => details.NotCounted != null && wallet.Ledger?.CountsNow(details.TransactionId, details.PaymentId, assetId, amount) is not true;
+            => details.NotCounted != null
+               && wallet.Ledger?.CountsNow(details.TransactionId, details.PaymentId, assetId, amount,
+                   details.NotCounted.Reason == ZanoPaymentReconciliationNotification.Reason.SameKey.ToString()) is not true;
 
         private static bool IsToldAndStillNotCounted(ZanoWalletCheck wallet, MatchedTransfer transfer)
             => transfer.Match.ExistingPayments.FirstOrDefault(payment =>
@@ -138,13 +162,15 @@ namespace BTCPayServer.Plugins.Zano.Services
 
         // Puts the wallet's word into the payment's row. True when the shop had been told that
         // the wallet does not count the payment, and now it does.
-        private bool ApplyWalletAnswer(InvoiceEntity invoice, ZanoPaymentData details, ZanoWalletAnswer answer, PaymentStatus status, DateTimeOffset now)
+        private bool ApplyWalletAnswer(
+            ZanoWalletCheck wallet, InvoiceEntity invoice, ZanoPaymentData details, ZanoWalletAnswer answer, PaymentStatus status, DateTimeOffset now)
         {
             if (answer != ZanoWalletAnswer.Counted)
             {
                 return false;
             }
             details.WalletHeight = details.BlockHeight;
+            details.WalletFinal = wallet.IsFinal(details.BlockHeight);
             if (details.NotCounted is null)
             {
                 return false;
@@ -160,16 +186,21 @@ namespace BTCPayServer.Plugins.Zano.Services
         // them. Their status changes only when they had settled before: then they become
         // Unaccounted, as a Bitcoin payment does that was accepted without confirmations and is
         // replaced. That is a settled payment lost, so LossLimit applies. Beyond it the status
-        // stays, the shop is told all the same.
+        // stays, unless the invoice is still open: there the payment waits for the wallet, so
+        // that it cannot complete the invoice. The shop is told in any case.
         private void TellAboutRefusedPayments(
             ZanoWalletCheck wallet, List<CryptoScanContext> perCrypto, bool allPaymentsLoaded, HashSet<string> unsaved,
             List<(PaymentEntity Payment, InvoiceEntity Invoice)> updated, ZanoReconciliationStats stats, DateTimeOffset now)
         {
+            if (wallet.Refused.Count == 0)
+            {
+                return;
+            }
             var handlers = perCrypto.ToDictionary(ctx => ctx.CryptoCode, ctx => ctx.Handler, StringComparer.OrdinalIgnoreCase);
             var recentlyLost = perCrypto
                 .SelectMany(ctx => ctx.ExpandedInvoices.SelectMany(i => i.ExistingPayments).Select(p => ctx.Handler.ParsePaymentDetails(p.Details)))
                 .Count(details => details != null && WentMissingRecently(details, now));
-            foreach (var (key, cryptoCode, invoice, payment, counted, sameKey) in wallet.Refused)
+            foreach (var (key, cryptoCode, invoice, payment, blockHeight, counted, sameKey) in wallet.Refused)
             {
                 // A payment this pass did not load could be lost too.
                 if (unsaved.Contains(key) || (payment.Status == PaymentStatus.Settled && !allPaymentsLoaded))
@@ -185,6 +216,11 @@ namespace BTCPayServer.Plugins.Zano.Services
                     payment.Status = PaymentStatus.Unaccounted;
                     details.UnaccountedAt = now.ToUnixTimeSeconds();
                 }
+                else if (payment.Status == PaymentStatus.Settled && invoice.Status != InvoiceStatus.Settled)
+                {
+                    payment.Status = PaymentStatus.Processing;
+                }
+                details.BlockHeight = blockHeight;
                 details.WalletHeight = null;
                 details.NotCounted = new ZanoNotCounted
                 {

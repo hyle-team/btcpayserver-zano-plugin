@@ -28,8 +28,9 @@ public class ZanoWalletOutputsTests
 
     private static string Answer(params string[] outputs) => $$"""{ "id": 0, "jsonrpc": "2.0", "result": { "outputs": [{{string.Join(",", outputs)}}] } }""";
 
-    private static Task<ZanoWalletOutputs> ReadAsync(string answer)
-        => ZanoWalletOutputs.ReadAsync(new JsonRpcClient(new Uri("http://wallet.invalid/"), new HttpClient(new Canned(answer))), TestContext.Current.CancellationToken);
+    private static Task<ZanoWalletOutputs> ReadAsync(string answer, params int[] transactions)
+        => ZanoWalletOutputs.ReadAsync(new JsonRpcClient(new Uri("http://wallet.invalid/"), new HttpClient(new Canned(answer))),
+            transactions.Select(Tx).ToHashSet(StringComparer.OrdinalIgnoreCase), TestContext.Current.CancellationToken);
 
     [Fact]
     public async Task OnlyTheLaterOfTwoOutputsWithOneKeyIsRepeated()
@@ -57,6 +58,14 @@ public class ZanoWalletOutputsTests
 
         Assert.Equal(18446744073709551616m, outputs.RepeatedAmount(Tx(2).ToUpperInvariant(), Zano));
         Assert.Equal(5, outputs.RepeatedAmount(Tx(3), Zano));
+    }
+
+    [Fact]
+    public async Task TheAmountsOfTheNamedTransactionsAreAddedUp()
+    {
+        var outputs = await ReadAsync(Answer(Output(0, 1, 1), Output(1, 2, 2), Output(2, 3, 2, "7"), Output(3, 1, 2, "9"), Output(4, 4, 2, "11", OtherAsset)), 2);
+
+        Assert.Equal((21, 9, 11, 0), (outputs.AmountOf(Tx(2), Zano), outputs.RepeatedAmount(Tx(2), Zano), outputs.AmountOf(Tx(2).ToUpperInvariant(), OtherAsset), outputs.AmountOf(Tx(1), Zano)));
     }
 
     // The wallet gives every output its own number and keeps it when others are removed.
@@ -91,7 +100,7 @@ public class ZanoWalletOutputsTests
         Answer(Output(0, 1, 1), Output(1, 2, 2))[..^400], Answer(Output(0, 1, 1))[..^6], Answer(Output(0, 1, 1), Output(1, 2, 2)).Replace("] } }", ""),
         // no order, or an entry that says too little
         Answer(Output(1, 1, 1), Output(0, 1, 2)), Answer(Output(1, 1, 1), Output(1, 1, 2)), Answer(Output(0, 1, 1).Replace("out_id", "id")), Answer(Output(0, 1, 1).Replace("tx_id", "tx")),
-        Answer(Output(0, 1, 1).Replace("\"amount\"", "\"sum\"")), Answer(Output(0, 1, 1).Replace("asset_id", "asset")), Answer(Output(0, 1, 1).Replace("pub_key", "key")), Answer(Output(0, 1, 1).Replace(1.ToString("x64"), "12"))
+        Answer(Output(0, 1, 1).Replace("\"amount\"", "\"sum\"")), Answer(Output(0, 1, 1).Replace("asset_id", "asset")), Answer(Output(0, 1, 1).Replace(Tx(1), "1")), Answer(Output(0, 1, 1).Replace("pub_key", "key")), Answer(Output(0, 1, 1).Replace(1.ToString("x64"), "12"))
     };
 
     // Half a list must not pass for a whole one.

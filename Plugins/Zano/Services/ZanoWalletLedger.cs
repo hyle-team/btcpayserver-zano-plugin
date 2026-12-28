@@ -48,7 +48,8 @@ namespace BTCPayServer.Plugins.Zano.Services
         {
             _asked = paymentIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
             Height = wallet.CurrentHeight;
-            WatchOnly = wallet.IsWatchOnly;
+            // If it does not say it, its outputs are compared as well. That costs a call.
+            WatchOnly = wallet.IsWatchOnly ?? true;
             Address = wallet.Address;
             _payments = payments.Where(p => p.BlockHeight > 0).ToLookup(p => Key(p.TxHash, p.PaymentId), StringComparer.OrdinalIgnoreCase);
             foreach (var row in rows.Where(r => !string.IsNullOrEmpty(r.TxHash)))
@@ -119,8 +120,8 @@ namespace BTCPayServer.Plugins.Zano.Services
                 return (hasReadBlock ? ZanoWalletAnswer.NotCounted : ZanoWalletAnswer.Open, 0);
             }
             // In another block: the wallet or the daemon has not followed a reorganization yet.
-            var counted = listed.Where(p => p.BlockHeight == blockHeight).Select(p => AmountOf(p, assetId)).Max();
-            if (counted is null || (WatchOnly && Outputs is null && !WithoutOutputs))
+            var counted = listed.Where(p => p.BlockHeight == blockHeight && IsShown(p)).Select(p => AmountOf(p, assetId)).Max();
+            if (counted is null)
             {
                 return (ZanoWalletAnswer.Open, 0);
             }
@@ -128,14 +129,18 @@ namespace BTCPayServer.Plugins.Zano.Services
             return (spendable >= amount ? ZanoWalletAnswer.Counted : ZanoWalletAnswer.NotCounted, spendable);
         }
 
+        public bool IsWaiting(string transactionId) => _waiting.Contains(transactionId);
+
         // The block in which the wallet has a payment.
         public long? ListedAt(string transactionId, string paymentId)
             => _payments[Key(transactionId, paymentId)].Select(p => (long?)p.BlockHeight).Max();
 
         // Whether the wallet counts a payment now, in whatever block, that it did not count
-        // before. A watch-only wallet has to show its outputs for that.
-        public bool CountsNow(string transactionId, string paymentId, string assetId, decimal amount)
-            => (!WatchOnly || Outputs != null) && ListedAt(transactionId, paymentId) is { } height
+        // before. A watch-only wallet has to show its outputs for that. sameKey: an earlier output
+        // had the key of this one. If that is gone from a list with gaps, the wallet has removed
+        // it because it is spent, and this one can never be.
+        public bool CountsNow(string transactionId, string paymentId, string assetId, decimal amount, bool sameKey = false)
+            => (!WatchOnly || (Outputs != null && !(sameKey && Outputs.Removed > 0))) && ListedAt(transactionId, paymentId) is { } height
                && Ask(transactionId, paymentId, assetId, amount, height).Answer == ZanoWalletAnswer.Counted;
 
         // Whether an address certainly belongs to another wallet than this one.
@@ -149,6 +154,21 @@ namespace BTCPayServer.Plugins.Zano.Services
             const int start = 11, end = 88;
             return address?.Length >= end && Address?.Length >= end && !address.AsSpan(start..end).SequenceEqual(Address.AsSpan(start..end));
         }
+
+        // The transactions that the wallet lists in blocks for the payment IDs that were asked for.
+        public IReadOnlySet<string> Transactions => _payments.SelectMany(g => g).Select(p => p.TxHash).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        // Those of them that the list of outputs does not show.
+        public IEnumerable<string> NotShown => _payments.SelectMany(g => g).Where(p => !IsShown(p)).Select(p => p.TxHash).Distinct();
+
+        // For a watch-only wallet the outputs decide too. They say something about a payment only
+        // if they show it with the same amounts. What was spent long ago may be missing there.
+        private bool IsShown(Payment payment)
+            => !WatchOnly || WithoutOutputs
+               || (Outputs != null
+                   && (Outputs.Removed > 0
+                       || (Outputs.AmountOf(payment.TxHash, ZanoAssets.NativeAssetId) >= payment.Amount
+                           && (payment.PaymentSubtransfers ?? []).All(s => Outputs.AmountOf(payment.TxHash, s.AssetId) >= s.Amount))));
 
         // Whether the outputs decide about a payment that the wallet lists with this many confirmations.
         public bool NeedsOutputs(string transactionId, string paymentId, long confirmations)

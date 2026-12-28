@@ -33,7 +33,7 @@ public class ZanoWalletLedgerTests
     }
 
     private static ZanoWalletLedger Ledger(long walletHeight, IEnumerable<Payment> payments, params ZanoTransfer[] rows) =>
-        new(new GetWalletInfoResponse { CurrentHeight = walletHeight }, [Pid(1)], payments, rows);
+        new(new GetWalletInfoResponse { CurrentHeight = walletHeight, IsWatchOnly = false }, [Pid(1)], payments, rows);
 
     private static (ZanoWalletAnswer, decimal) Ask(ZanoWalletLedger ledger, string asset = Zano, decimal amount = One, long block = AnchorHeight)
         => ledger.Ask(Tx(1), Pid(1), asset, amount, block);
@@ -93,6 +93,47 @@ public class ZanoWalletLedgerTests
         Assert.True(Ledger(WalletHeight, [Listed(One, AnchorHeight + 1)]).CountsNow(Tx(1), Pid(1), Zano, One));
         Assert.False(Ledger(WalletHeight, [Listed(One, AnchorHeight + 1)]).CountsNow(Tx(1), Pid(1), Zano, One + 1));
         Assert.False(Ledger(WalletHeight, []).CountsNow(Tx(1), Pid(1), Zano, One));
+    }
+
+    // A watch-only wallet counts two outputs with the same key. So one that does not say what
+    // it is has to show its outputs too, and they have to contain the whole payment.
+    [Theory]
+    [InlineData(true, ZanoWalletAnswer.Open)]
+    [InlineData(null, ZanoWalletAnswer.Open)]
+    [InlineData(false, ZanoWalletAnswer.Counted)]
+    public async Task AWatchOnlyWalletHasToShowItsOutputs(bool? watchOnly, object withoutOutputs)
+    {
+        var ledger = new ZanoWalletLedger(new GetWalletInfoResponse { CurrentHeight = AnchorHeight, IsWatchOnly = watchOnly }, [Pid(1)],
+            [Listed(One, assets: Asset(7))], []);
+        Assert.Equal(withoutOutputs, Ask(ledger).Item1);
+        Assert.Equal(watchOnly is not false, ledger.NeedsOutputs(Tx(1), Pid(1), 1));
+        string[] notShown = watchOnly is false ? [] : [Tx(1)];
+        foreach (var (zano, other) in new[] { (0m, 0m), (One - 1, 7m), (One, 6m) })
+        {
+            ledger.Outputs = await OutputsAsync(ledger, zano, other);
+            Assert.Equal(withoutOutputs, Ask(ledger).Item1);
+            Assert.Equal(notShown, ledger.NotShown);
+        }
+        ledger.Outputs = await OutputsAsync(ledger, One, 7);
+        Assert.Equal(ZanoWalletAnswer.Counted, Ask(ledger).Item1);
+        Assert.Empty(ledger.NotShown);
+    }
+
+    // What was spent long ago is missing in the list, and the numbers have a gap then.
+    [Fact]
+    public async Task AListWithAGapNeedNotShowThePayment()
+    {
+        var ledger = new ZanoWalletLedger(new GetWalletInfoResponse { CurrentHeight = AnchorHeight, IsWatchOnly = true }, [Pid(1)], [Listed(One)], []);
+        ledger.Outputs = await OutputsAsync(ledger, 0, 0, firstId: 1);
+        Assert.Equal(ZanoWalletAnswer.Counted, Ask(ledger).Item1);
+    }
+
+    private static async Task<ZanoWalletOutputs> OutputsAsync(ZanoWalletLedger ledger, decimal zano, decimal other, int firstId = 0)
+    {
+        var outputs = new[] { (Zano, zano), (OtherAsset, other) }.Select((o, i) => new { out_id = firstId + i, amount = o.Item2, asset_id = o.Item1, pub_key = (i + 1).ToString("x64"), tx_id = Tx(1) });
+        using var reader = new JsonTextReader(new StringReader(JsonConvert.SerializeObject(new { outputs })));
+        await reader.ReadAsync(TestContext.Current.CancellationToken);
+        return await ZanoWalletOutputs.ParseAsync(reader, ledger.Transactions, TestContext.Current.CancellationToken);
     }
 
     // Two wallets that were made for this test, one of them auditable, with an integrated

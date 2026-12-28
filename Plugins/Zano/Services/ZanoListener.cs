@@ -788,7 +788,7 @@ namespace BTCPayServer.Plugins.Zano.Services
             var dueKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             evidence.Retain(work.Where(r => r.Payment.Status == PaymentStatus.Settled || unsaved.Contains(r.Key))
                 .Select(r => r.Key).ToHashSet(StringComparer.OrdinalIgnoreCase));
-            StoreCountedPayments(wallet, perCrypto, updated, now);
+            StoreWalletAnswers(wallet, perCrypto, updated, now);
 
             for (var i = 0; i < work.Count; i++)
             {
@@ -887,7 +887,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                             existingDetails.SettledAt ??= now.ToUnixTimeSeconds();
                         }
                         existingDetails.MissingPollCount = 0;
-                        ApplyWalletAnswer(invoice, existingDetails, answer, existing.Status, now);
+                        ApplyWalletAnswer(wallet, invoice, existingDetails, answer, existing.Status, now);
                         RefreshReconciliationActive(existingDetails, existing.Status, existing.ReceivedTime, now);
                         existing.Details = JToken.FromObject(existingDetails, ctx.Handler.Serializer);
                         updated.Add((existing, invoice));
@@ -921,7 +921,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                             existingDetails.SettledAt ??= now.ToUnixTimeSeconds();
                         }
                         existingDetails.MissingPollCount = 0;
-                        if (!ApplyWalletAnswer(invoice, existingDetails, answer, existing.Status, now))
+                        if (!ApplyWalletAnswer(wallet, invoice, existingDetails, answer, existing.Status, now))
                         {
                             QueueAlertLogged(invoice, existingDetails, ZanoPaymentReconciliationNotification.Kind.PaymentRestored, existing.Status, now);
                         }
@@ -944,7 +944,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                         && ConfirmationsRequired(existingDetails, invoice.SpeedPolicy) <= confirmations.Value)
                     {
                         ApplyVerifiedPlacement(existingDetails, probe.KeeperBlock.Value, confirmations.Value);
-                        ApplyWalletAnswer(invoice, existingDetails, ZanoWalletAnswer.Counted, existing.Status, now);
+                        ApplyWalletAnswer(wallet, invoice, existingDetails, ZanoWalletAnswer.Counted, existing.Status, now);
                         RefreshReconciliationActive(existingDetails, existing.Status, existing.ReceivedTime, now);
                         existing.Details = JToken.FromObject(existingDetails, ctx.Handler.Serializer);
                         updated.Add((existing, invoice));
@@ -1053,7 +1053,9 @@ namespace BTCPayServer.Plugins.Zano.Services
                     {
                         continue;
                     }
-                    var unmatched = payment.Status == PaymentStatus.Settled && !IsHoldPastWindow(payment, details, now)
+                    // One that the wallet does not count is not looked up any more, and the store
+                    // knows about it. It neither is lost nor could be.
+                    var unmatched = payment.Status == PaymentStatus.Settled && details.NotCounted is null && !IsHoldPastWindow(payment, details, now)
                                     && !(matchedByCrypto.TryGetValue(ctx.CryptoCode, out var matched)
                                          && matched.Contains(DropDetectionKey(details.TransactionId, details.PaymentId, details.AssetId)));
                     if (unmatched && details.MissingPollCount > 0)
@@ -2365,6 +2367,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                 .SingleOrDefault(c => c.Id == id && c.PaymentMethodId == pmi);
             var oldDetails = alreadyExistingPayment is null ? null : handler.ParsePaymentDetails(alreadyExistingPayment.Details);
             details.WalletHeight = oldDetails?.WalletHeight;
+            details.WalletFinal = oldDetails?.WalletFinal ?? false;
             details.NotCounted = oldDetails?.NotCounted;
             var amount = alreadyExistingPayment is null ? totalAmount : AtomicAmount(handler, invoice, alreadyExistingPayment);
             var answer = wallet.Ask(WorkKey(cryptoCode, invoice.Id, id), cryptoCode, invoice, alreadyExistingPayment, details, quotedAsset, amount, blockHeight);
@@ -2377,7 +2380,7 @@ namespace BTCPayServer.Plugins.Zano.Services
 
             if (alreadyExistingPayment == null)
             {
-                ApplyWalletAnswer(invoice, details, answer, status, UtcNow);
+                ApplyWalletAnswer(wallet, invoice, details, answer, status, UtcNow);
                 var paymentData = new PaymentData()
                 {
                     Status = status,
@@ -2460,14 +2463,17 @@ namespace BTCPayServer.Plugins.Zano.Services
                 details.HoldAlertedAt = oldDetails?.HoldAlertedAt;
                 EndHold(details, invoice, UtcNow);
                 details.MissingPollCount = 0;
-                if (status == PaymentStatus.Settled && blockHeight == 0)
+                if (status == PaymentStatus.Settled
+                    && (blockHeight == 0 || (oldDetails?.BlockHeight == 0 && answer != ZanoWalletAnswer.Counted)))
                 {
                     // Back in the pool, which is enough without confirmations. The block it had
-                    // stays on record: the loss check needs to know that there was one.
+                    // stays on record: the loss check needs to know that there was one. The first
+                    // block comes on record when the wallet counts the payment there too. Until
+                    // then it is looked after for a week (see NeedsReconciliation).
                     details.BlockHeight = oldDetails?.BlockHeight ?? 0;
                 }
 
-                var countedLater = ApplyWalletAnswer(invoice, details, answer, status, UtcNow);
+                var countedLater = ApplyWalletAnswer(wallet, invoice, details, answer, status, UtcNow);
 
                 if (invoice.Status == InvoiceStatus.Settled || IsClosedUnsettled(invoice.Status))
                 {
@@ -2482,7 +2488,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                     // stored.
                     if (alreadyExistingPayment.Status == status && (oldDetails?.MissingPollCount ?? 0) == 0
                         && details.WalletHeight == oldDetails?.WalletHeight && !countedLater
-                        && (status == PaymentStatus.Settled ? blockHeight == 0 || oldDetails?.BlockHeight == blockHeight : invoice.Status == InvoiceStatus.Settled))
+                        && (status == PaymentStatus.Settled ? oldDetails?.BlockHeight == details.BlockHeight : invoice.Status == InvoiceStatus.Settled))
                     {
                         return;
                     }

@@ -468,7 +468,7 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
             }
             if (payload.Value<string>("method") == "get_wallet_info")
             {
-                return Json(new JObject { ["current_height"] = size - 1 });
+                return Json(new JObject { ["current_height"] = size - 1, ["is_whatch_only"] = false });
             }
             if (payload.Value<string>("method") == "get_bulk_payments")
             {

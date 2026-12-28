@@ -153,7 +153,7 @@ public class ZanoClosedInvoiceTests(ITestOutputHelper helper) : ZanoIntegrationT
             object body = payload.Value<string>("method") switch
             {
                 "get_recent_txs_and_info2" => new { result = new { transfers = new[] { new { tx_hash = AnchorTx, height = 985 } }, total_transfers = 1, last_item_index = 0 } },
-                "get_wallet_info" => new { result = new { current_height = 999 } },
+                "get_wallet_info" => new { result = new { current_height = 999, is_whatch_only = false } },
                 "get_bulk_payments" => new { result = new { } },
                 "get_tx_details" when tx == AnchorTx => new { result = new { status = "OK", tx_info = new { id = tx, keeper_block = 985 } } },
                 "get_tx_details" when tx == Tx(104) => new { result = new { status = "OK", tx_info = new { id = tx, keeper_block = -1 } } },

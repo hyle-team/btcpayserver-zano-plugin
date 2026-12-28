@@ -371,6 +371,7 @@ public class ZanoReorganizationTests
         invoice.SetPaymentPrompt(method, prompt);
         SetDetail(invoice, "blockHeight", block);
         SetDetail(invoice, "walletHeight", block);
+        SetDetail(invoice, "walletFinal", WalletHeight >= block + ZanoWalletLedger.SafeDepth);
         SetDetail(invoice, "confirmationCount", required);
         SetDetail(invoice, "invoiceSettledConfirmationThreshold", required);
         return (new PassListener(new FakeRpc { WalletReceipts = [Receipt(1, height: block)] }, [invoice]), invoice);
