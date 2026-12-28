@@ -553,12 +553,15 @@ namespace BTCPayServer.Plugins.Zano.Services
                     start = 0;
             }
 
+            string previousOrder = null;
+            string lastOrder = null;
             for (var i = 0; i < work.Length && !probeToken.IsCancellationRequested; i++)
             {
                 var (cand, matchingInvoice, settled, settledBlock, target, _, order) = work[(start + i) % work.Length];
                 if (string.IsNullOrEmpty(cand.TxHash))
                     continue;
 
+                (previousOrder, lastOrder) = (lastOrder, order);
                 _candidateCursor[ctx.CryptoCode] = order;
                 var proof = await ProbeDaemonAsync(ctx.CryptoCode, cand.TxHash, null, answers, stats, probeToken, cancellationToken,
                     height => byTransaction[cand.TxHash].Max(item => item.Target(height)));
@@ -608,6 +611,12 @@ namespace BTCPayServer.Plugins.Zano.Services
                     cand.AssetId,
                     matchingInvoice.Invoice,
                     updatedPaymentEntities, cancellationToken);
+            }
+            if (probeToken.IsCancellationRequested && previousOrder != null)
+            {
+                // The lookups before the last one used up the time. It goes first next pass;
+                // resuming after it could cut the same one short every time.
+                _candidateCursor[ctx.CryptoCode] = previousOrder;
             }
 
             if (updatedPaymentEntities.Any())
