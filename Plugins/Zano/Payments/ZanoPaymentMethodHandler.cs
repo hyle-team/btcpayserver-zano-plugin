@@ -7,6 +7,7 @@ using BTCPayServer.Data;
 using BTCPayServer.Payments;
 using BTCPayServer.Plugins.Zano.RPC.Models;
 using BTCPayServer.Plugins.Zano.Services;
+using BTCPayServer.Services.Invoices;
 
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -35,10 +36,45 @@ namespace BTCPayServer.Plugins.Zano.Payments
 
         bool IsReady() => _zanoRpcProvider.IsConfigured(_network.CryptoCode) && _zanoRpcProvider.IsAvailable(_network.CryptoCode);
 
+        // An invoice that is activated at the checkout keeps the asset ID and the decimals it was made
+        // with. They have to be right, and so has the asset in the list of the server.
+        private async Task<(ZanoAssetState State, string Reason)> CheckAssetAsync(PaymentPrompt savedPrompt)
+        {
+            if (_network.IsNative)
+            {
+                return (ZanoAssetState.Confirmed, null);
+            }
+
+            var state = _zanoRpcProvider.Assets.StateOf(_network);
+            var savedAsset = savedPrompt is null ? null
+                : ZanoOnChainPaymentMethodDetails.ResolveAssetId(_network, ParsePaymentPromptDetails(savedPrompt.Details)?.AssetId);
+            if (savedAsset != null && (savedAsset != _network.AssetId || state == ZanoAssetState.Confirmed))
+            {
+                await _zanoRpcProvider.AskForAssetAsync(_network.CryptoCode, savedAsset);
+                state = _zanoRpcProvider.Assets.StateOf(_network, savedAsset, savedPrompt.Divisibility);
+                if (state == ZanoAssetState.WrongDecimals)
+                {
+                    return (state, "This invoice was made with a wrong number of decimals for the asset. Create a new invoice.");
+                }
+            }
+            return (state, ZanoAssetTexts.ForStore(state));
+        }
+
         public async Task BeforeFetchingRates(PaymentMethodContext context)
         {
-            context.Prompt.Currency = _network.CryptoCode;
             var savedPrompt = context.InvoiceEntity.GetPaymentPrompt(PaymentMethodId);
+            var (state, reason) = await CheckAssetAsync(savedPrompt);
+            // Without a currency, core asks for no rate. An invoice that is activated only at the checkout
+            // can wait for the word of the node until then, as it waits for the node itself. A wrong asset
+            // is not left for the checkout: activated, it goes to ConfigurePrompt now, which refuses it.
+            if (state != ZanoAssetState.Confirmed && (context.Prompt.Activated || state != ZanoAssetState.Unchecked))
+            {
+                context.Prompt.Inactive = false;
+                context.State = new PaymentMethodUnavailableException(reason);
+                return;
+            }
+
+            context.Prompt.Currency = _network.CryptoCode;
             context.Prompt.Divisibility = savedPrompt?.Divisibility ?? _network.Divisibility;
             var assetId = ZanoOnChainPaymentMethodDetails.ResolveAssetId(_network,
                 savedPrompt is null ? _network.AssetId : ParsePaymentPromptDetails(savedPrompt.Details)?.AssetId);
@@ -72,6 +108,9 @@ namespace BTCPayServer.Plugins.Zano.Payments
         {
             if (!await _walletAccess.IsApprovedAsync(context.Store.Id))
                 throw new PaymentMethodUnavailableException("A server operator must approve this store's use of the shared Zano wallet.");
+
+            if (context.State is PaymentMethodUnavailableException refusal)
+                throw refusal;
 
             var assetId = ParsePaymentPromptDetails(context.Prompt.Details)?.AssetId;
             if (assetId == null)

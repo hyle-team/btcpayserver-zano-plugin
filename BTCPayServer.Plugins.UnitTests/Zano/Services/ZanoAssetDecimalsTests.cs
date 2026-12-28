@@ -1,0 +1,564 @@
+using System.Net;
+
+using BTCPayServer.Abstractions.Contracts;
+using BTCPayServer.Client.Models;
+using BTCPayServer.Data;
+using BTCPayServer.Logging;
+using BTCPayServer.Payments;
+using BTCPayServer.Plugins.Zano;
+using BTCPayServer.Plugins.Zano.Configuration;
+using BTCPayServer.Plugins.Zano.Payments;
+using BTCPayServer.Plugins.Zano.RPC;
+using BTCPayServer.Plugins.Zano.Services;
+using BTCPayServer.Services.Invoices;
+
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
+using Moq;
+
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+
+using Xunit;
+
+using StoreData = BTCPayServer.Data.StoreData;
+
+namespace BTCPayServer.Plugins.UnitTests.Zano.Services;
+
+// The node and the wallet are simulated, with the answers that a real node gives.
+public class ZanoAssetDecimalsTests
+{
+    private const string Code = "ZANOUSDX";
+    private static readonly string AssetId = new('a', 64);
+    private static readonly string OtherAssetId = new('b', 64);
+
+    // For an ID that it does not have, the node sends an empty descriptor along.
+    private const string NotFound = """{"result":{"asset_descriptor":{"current_supply":0,"decimal_point":0,"full_name":"","ticker":""},"status":"NOT_FOUND"}}""";
+    private static string Found(int decimals) => $$$"""{"result":{"asset_descriptor":{"decimal_point":{{{decimals}}},"ticker":"USDX"},"status":"OK"}}""";
+
+    [Theory]
+    [InlineData(4, 4, ZanoAssetState.Confirmed)]
+    [InlineData(2, 4, ZanoAssetState.WrongDecimals)]
+    [InlineData(4, 0, ZanoAssetState.WrongDecimals)]
+    [InlineData(0, 0, ZanoAssetState.Confirmed)]
+    public async Task TheChainDecidesWhetherTheNumberIsRight(int listed, int onChain, ZanoAssetState expected)
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = Found(onChain) } };
+        var rpc = Rpc(node, listed);
+
+        await rpc.UpdateSummary(Code);
+
+        Assert.Equal(expected, StateOf(rpc));
+        Assert.Equal(onChain, rpc.Assets.DecimalsOf(AssetId));
+    }
+
+    [Fact]
+    public async Task AnUnknownIdIsNotConfirmedByTheZeroInItsEmptyDescriptor()
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = NotFound } };
+        var rpc = Rpc(node, listed: 0);
+
+        await rpc.UpdateSummary(Code);
+
+        Assert.Equal(ZanoAssetState.NotFound, StateOf(rpc));
+        Assert.Null(rpc.Assets.DecimalsOf(AssetId));
+    }
+
+    [Theory]
+    [InlineData("""{"error":{"code":-32601,"message":"Method not found"}}""")]
+    [InlineData("""{"result":null}""")]
+    [InlineData("""{"result":{"status":"BUSY"}}""")]
+    [InlineData("""{"result":{"status":"OK"}}""")]
+    [InlineData("""{"result":{"status":"OK","asset_descriptor":{}}}""")]
+    [InlineData("no JSON")]
+    [InlineData(null)]
+    public async Task NoAnswerIsNotAWrongAnswer(string? reply)
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = reply } };
+        var rpc = Rpc(node, listed: 4);
+
+        await rpc.UpdateSummary(Code);
+        Assert.Equal(ZanoAssetState.Unchecked, StateOf(rpc));
+
+        node.Assets[AssetId] = Found(4);
+        Clock(rpc).Now += TimeSpan.FromMinutes(1);
+        await rpc.UpdateSummary(Code);
+        Assert.Equal(ZanoAssetState.Confirmed, StateOf(rpc));
+    }
+
+    [Fact]
+    public async Task AnAssetIsAskedForOnceAMinuteUntilItIsKnownAndThenNeverAgain()
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = NotFound } };
+        var rpc = Rpc(node, listed: 4);
+
+        // The status is updated every ten seconds as long as the wallet is away.
+        for (var i = 0; i < 12; i++)
+        {
+            await rpc.UpdateSummary(Code);
+            Clock(rpc).Now += TimeSpan.FromSeconds(10);
+        }
+        Assert.Equal(2, node.Asked(AssetId));
+        Assert.Equal(ZanoAssetState.NotFound, StateOf(rpc));
+
+        // Its registration is in a block now.
+        node.Assets[AssetId] = Found(4);
+        for (var i = 0; i < 100; i++)
+        {
+            await rpc.UpdateSummary(Code);
+            Clock(rpc).Now += TimeSpan.FromMinutes(1);
+        }
+        Assert.Equal(3, node.Asked(AssetId));
+        Assert.Equal(ZanoAssetState.Confirmed, StateOf(rpc));
+    }
+
+    [Fact]
+    public async Task ANodeThatIsStillSynchronizingIsNotAsked()
+    {
+        using var node = new FakeNode { NetworkState = 1, Assets = { [AssetId] = NotFound } };
+        var rpc = Rpc(node, listed: 4);
+
+        await rpc.UpdateSummary(Code);
+        await rpc.AskForAssetAsync(Code, AssetId, TestContext.Current.CancellationToken);
+
+        Assert.Equal(0, node.Asked(AssetId));
+        Assert.Equal(ZanoAssetState.Unchecked, StateOf(rpc));
+    }
+
+    [Fact]
+    public async Task ZanoItselfIsNeverAskedFor()
+    {
+        using var node = new FakeNode();
+        var rpc = Rpc(node, listed: 4);
+
+        await rpc.UpdateSummary("ZANO");
+
+        Assert.Equal(0, node.Calls.GetValueOrDefault("get_asset_info"));
+        Assert.Equal(ZanoAssetState.Confirmed, rpc.Assets.StateOf(Zano));
+    }
+
+    [Fact]
+    public async Task TheAnswerIsThereBeforeThePaymentsAreRead()
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = Found(4) } };
+        var events = new EventAggregator(new Logs());
+        var rpc = Rpc(node, listed: 4, events);
+        ZanoAssetState? whenAvailable = null;
+        using var subscription = events.Subscribe<ZanoRpcProvider.ZanoDaemonStateChange>(_ => whenAvailable = StateOf(rpc));
+
+        await rpc.UpdateSummary(Code);
+
+        Assert.Equal(ZanoAssetState.Confirmed, whenAvailable);
+    }
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(2)]
+    public async Task AnAnswerStaysWhenTheNodeGoesAway(int listed)
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = Found(4) } };
+        var rpc = Rpc(node, listed);
+        await rpc.UpdateSummary(Code);
+        var before = StateOf(rpc);
+
+        node.IsDown = true;
+        Clock(rpc).Now += TimeSpan.FromHours(1);
+        await rpc.UpdateSummary(Code);
+
+        Assert.False(rpc.IsAvailable(Code));
+        Assert.Equal(before, StateOf(rpc));
+    }
+
+    [Fact]
+    public async Task AWrongAssetDoesNotMakeTheServerLookUnsynchronized()
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = Found(4) } };
+        var rpc = Rpc(node, listed: 2);
+
+        await rpc.UpdateSummary("ZANO");
+        await rpc.UpdateSummary(Code);
+
+        Assert.Equal(ZanoAssetState.WrongDecimals, StateOf(rpc));
+        Assert.True(new ZanoSyncSummaryProvider(rpc).AllAvailable());
+    }
+
+    [Theory]
+    [InlineData(false, 2, "This asset is switched off on this server, because its number of decimals does not match the Zano chain. A server admin has to correct it.")]
+    [InlineData(true, 2, "This asset is switched off on this server, because its number of decimals does not match the Zano chain. A server admin has to correct it.")]
+    [InlineData(false, null, "The Zano node has not confirmed this asset yet. Try again in a few minutes.")]
+    public async Task ARefusedAssetGetsNoRateAndNoAddress(bool atTheCheckout, int? listed, string reason)
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = listed is null ? null : Found(4) } };
+        var rpc = Rpc(node, listed ?? 4);
+        await rpc.UpdateSummary(Code);
+
+        var (context, logs) = await CreatePromptAsync(rpc, NewInvoice(), listed ?? 4, atTheCheckout);
+
+        Assert.Equal(PaymentMethodContext.ContextStatus.Failed, context.Status);
+        Assert.Null(context.Prompt.Currency);
+        Assert.Null(context.Prompt.Destination);
+        Assert.Contains(logs, log => log.Contains(reason));
+        Assert.Equal(0, node.Calls.GetValueOrDefault("make_integrated_address"));
+    }
+
+    [Fact]
+    public async Task AnUnknownAssetIsRefusedAndAKnownOneGetsItsAddress()
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = NotFound } };
+        var rpc = Rpc(node, listed: 4);
+        await rpc.UpdateSummary(Code);
+        var (refused, logs) = await CreatePromptAsync(rpc, NewInvoice(), listed: 4);
+        Assert.Equal(PaymentMethodContext.ContextStatus.Failed, refused.Status);
+        Assert.Contains(logs, log => log.Contains("the Zano node does not know its asset ID"));
+
+        node.Assets[AssetId] = Found(4);
+        Clock(rpc).Now += TimeSpan.FromMinutes(1);
+        await rpc.UpdateSummary(Code);
+        var (created, _) = await CreatePromptAsync(rpc, NewInvoice(), listed: 4);
+
+        Assert.Equal(PaymentMethodContext.ContextStatus.Created, created.Status);
+        Assert.Equal(4, created.Prompt.Divisibility);
+        Assert.StartsWith("iZ", created.Prompt.Destination);
+    }
+
+    [Fact]
+    public async Task AnInvoiceThatIsActivatedAtTheCheckoutCanWaitForTheAnswer()
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = null } };
+        var rpc = Rpc(node, listed: 4);
+        await rpc.UpdateSummary(Code);
+
+        var (context, _) = await CreatePromptAsync(rpc, NewInvoice(), listed: 4, atTheCheckout: true);
+
+        Assert.Equal(PaymentMethodContext.ContextStatus.WaitingForActivation, context.Status);
+        Assert.Equal(Code, context.Prompt.Currency);
+    }
+
+    // The list is right, or right again. The invoice keeps what it was made with.
+    [Theory]
+    [InlineData(4, null)]
+    [InlineData(2, "This invoice was made with a wrong number of decimals for the asset. Create a new invoice.")]
+    public async Task TheCheckoutLooksAtTheNumberOfTheInvoice(int saved, string? reason)
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = Found(4) } };
+        var rpc = Rpc(node, listed: 4);
+        await rpc.UpdateSummary(Code);
+
+        var (context, logs) = await CreatePromptAsync(rpc, NewInvoice(saved, AssetId), listed: 4);
+
+        Assert.Equal(reason is null ? PaymentMethodContext.ContextStatus.Created : PaymentMethodContext.ContextStatus.Failed, context.Status);
+        Assert.Equal(reason is not null, logs.Any(log => log.Contains("Payment method unavailable")));
+        Assert.True(reason is null || logs.Any(log => log.Contains(reason)));
+    }
+
+    // The ticker belongs to another asset in the list by now. Nobody else asks for the old one.
+    [Theory]
+    [InlineData(6, true)]
+    [InlineData(4, false)]
+    public async Task TheCheckoutAsksForTheAssetOfTheInvoice(int saved, bool offered)
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = Found(4), [OtherAssetId] = Found(6) } };
+        var rpc = Rpc(node, listed: 4);
+        await rpc.UpdateSummary(Code);
+
+        var (context, _) = await CreatePromptAsync(rpc, NewInvoice(saved, OtherAssetId), listed: 4);
+
+        Assert.Equal(offered ? PaymentMethodContext.ContextStatus.Created : PaymentMethodContext.ContextStatus.Failed, context.Status);
+        Assert.Equal(1, node.Asked(OtherAssetId));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(PaymentStatus.Processing)]
+    [InlineData(PaymentStatus.Unaccounted)]
+    public async Task APaymentInWrongDecimalsIsHeldBackAndTheStoreIsToldOnce(PaymentStatus? recorded)
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = Found(4) } };
+        var rpc = Rpc(node, listed: 4);
+        await rpc.UpdateSummary(Code);
+        var listener = new TestListener(rpc);
+        var invoice = NewInvoice(2, AssetId, recorded);
+
+        for (var poll = 0; poll < 3; poll++)
+        {
+            Assert.True(await listener.IsHeldBackAsync(listener.Handler, invoice, AssetId, "tx", "pid", 30m, TestContext.Current.CancellationToken));
+        }
+
+        const string text = "The payment tx of 0.003 ZANOUSDX does not settle, because this invoice was made with 2 decimals for the asset and the Zano chain says 4. " +
+                            "Check the payment, then mark the invoice as settled or invalid by hand.";
+        Assert.Equal(("invoice", text), Assert.Single(listener.InvoiceLog));
+        Assert.Contains(text, Assert.Single(listener.Warnings));
+    }
+
+    // The row says 0.3, which are the 30 atomic units above in 2 decimals.
+    [Fact]
+    public async Task ARecordedPaymentIsToldWithItsTrueAmount()
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = Found(4) } };
+        var rpc = Rpc(node, listed: 4);
+        await rpc.UpdateSummary(Code);
+        var listener = new TestListener(rpc);
+        var invoice = NewInvoice(2, AssetId, PaymentStatus.Processing);
+        var payment = Assert.Single(invoice.GetPayments(false));
+
+        Assert.True(await listener.IsHeldBackAsync(listener.Handler, invoice, payment, listener.Handler.ParsePaymentDetails(payment.Details), TestContext.Current.CancellationToken));
+
+        Assert.Contains("The payment tx of 0.003 ZANOUSDX does not settle", Assert.Single(listener.InvoiceLog).Message);
+    }
+
+    // The answer comes a minute later. Only then is it clear whether the number of the invoice is right.
+    [Theory]
+    [InlineData(null, 4)]
+    [InlineData(NotFound, 4)]
+    [InlineData(null, 2)]
+    [InlineData(NotFound, 2)]
+    public async Task APaymentWaitsForTheAnswerWithoutAWordToTheStore(string? reply, int saved)
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = reply } };
+        var rpc = Rpc(node, listed: 4);
+        await rpc.UpdateSummary(Code);
+        var listener = new TestListener(rpc);
+        var invoice = NewInvoice(saved, AssetId);
+        Task<bool> IsHeldBack() => listener.IsHeldBackAsync(listener.Handler, invoice, AssetId, "tx", "pid", 30m, TestContext.Current.CancellationToken);
+
+        Assert.True(await IsHeldBack());
+        Assert.True(await IsHeldBack());
+        Assert.Empty(listener.InvoiceLog);
+        Assert.Contains("the payment tx waits", Assert.Single(listener.Warnings));
+
+        node.Assets[AssetId] = Found(4);
+        Clock(rpc).Now += TimeSpan.FromMinutes(1);
+        Assert.Equal(saved != 4, await IsHeldBack());
+        Assert.Equal(saved != 4 ? 1 : 0, listener.InvoiceLog.Count);
+    }
+
+    [Theory]
+    [InlineData(4, null)]
+    [InlineData(4, PaymentStatus.Processing)]
+    [InlineData(2, PaymentStatus.Settled)]
+    public async Task ARightNumberAndASettledPaymentAreLeftAlone(int saved, PaymentStatus? recorded)
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = Found(4) } };
+
+        // The number in the list does not matter for an open invoice.
+        var rpc = Rpc(node, listed: 2);
+        await rpc.UpdateSummary(Code);
+        var listener = new TestListener(rpc);
+
+        Assert.False(await listener.IsHeldBackAsync(listener.Handler, NewInvoice(saved, AssetId, recorded), AssetId, "tx", "pid", 30m, TestContext.Current.CancellationToken));
+        Assert.Empty(listener.InvoiceLog);
+        Assert.Empty(listener.Warnings);
+    }
+
+    [Theory]
+    [InlineData(4, "BTCPAY_ZANO_EXTRA_ASSETS gives it 2 decimals, the Zano chain says 4. Write 4 into the list and restart BTCPay Server.")]
+    [InlineData(30, "BTCPAY_ZANO_EXTRA_ASSETS gives it 2 decimals, the Zano chain says 30. The plugin supports at most 18, so remove the asset from the list.")]
+    public async Task TheAdminReadsBothNumbersAndWhatToDo(int onChain, string expected)
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = Found(onChain) } };
+        var rpc = Rpc(node, listed: 2);
+        await rpc.UpdateSummary(Code);
+
+        var text = ZanoAssetTexts.ForAdmin(Asset(2), rpc.Assets);
+
+        Assert.StartsWith("ZANOUSDX is switched off: ", text);
+        Assert.Contains(expected, text);
+        Assert.EndsWith(AssetId, text);
+    }
+
+    // The chain allows up to 255 decimals. No amount can be calculated with those.
+    [Fact]
+    public void APaymentInMoreDecimalsThanThePluginSupportsIsToldInAtomicUnits()
+        => Assert.StartsWith("The payment tx of 30 atomic units of ZANOUSDX does not settle", ZanoAssetTexts.ForPayment("tx", 30m, Code, 2, 255, true));
+
+    [Fact]
+    public async Task TheServerLogSaysItOncePerChange()
+    {
+        using var node = new FakeNode { IsDown = true, Assets = { [AssetId] = NotFound } };
+        var rpc = Rpc(node, listed: 2);
+        var log = new CapturingLogger();
+        var logs = new Logs();
+        logs.Configure(new FuncLoggerFactory(_ => log));
+        var updater = new ZanoSummaryUpdaterHostedService(rpc, Configuration(2), new EventAggregator(new Logs()), logs);
+        ZanoAssetState? logged = null;
+        async Task PollAsync()
+        {
+            Clock(rpc).Now += TimeSpan.FromMinutes(1);
+            await rpc.UpdateSummary(Code);
+            logged = updater.LogAsset(Code, logged);
+        }
+
+        await PollAsync();
+        Assert.Empty(log.Entries);
+
+        node.IsDown = false;
+        await PollAsync();
+        await PollAsync();
+        node.Assets[AssetId] = Found(4);
+        await PollAsync();
+        await PollAsync();
+
+        Assert.Collection(log.Entries,
+            entry => Assert.Contains("the Zano node does not know its asset ID", entry.Message),
+            entry => Assert.Contains("gives it 2 decimals, the Zano chain says 4", entry.Message));
+        Assert.All(log.Entries, entry => Assert.Equal(LogLevel.Error, entry.Level));
+    }
+
+    private static readonly ZanoSpecificBtcPayNetwork Zano = new() { CryptoCode = "ZANO", Divisibility = 12, AssetId = ZanoAssets.NativeAssetId, IsNative = true };
+    private static ZanoSpecificBtcPayNetwork Asset(int listed) => new() { CryptoCode = Code, Divisibility = listed, AssetId = AssetId };
+    private static ZanoAssetState StateOf(ZanoRpcProvider rpc) => rpc.Assets.StateOf(((TestCheck)rpc.Assets).Network);
+    private static TestCheck Clock(ZanoRpcProvider rpc) => (TestCheck)rpc.Assets;
+
+    private static ZanoConfiguration Configuration(int listed) => new()
+    {
+        ZanoConfigurationItems = new[] { Zano, Asset(listed) }.ToDictionary(network => network.CryptoCode, network => new ZanoConfigurationItem
+        {
+            Network = network,
+            DaemonRpcUri = new Uri("http://daemon.invalid"),
+            InternalWalletRpcUri = new Uri("http://wallet.invalid")
+        })
+    };
+
+    private static ZanoRpcProvider Rpc(FakeNode node, int listed, EventAggregator? events = null)
+    {
+        var factory = new Mock<IHttpClientFactory>();
+        factory.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(node, false));
+        return new ZanoRpcProvider(Configuration(listed), events ?? new EventAggregator(new Logs()), factory.Object, NullLogger<JsonRpcClient>.Instance)
+        {
+            Assets = new TestCheck(Asset(listed))
+        };
+    }
+
+    // An invoice over 0.3, with a prompt if it was made before.
+    private static InvoiceEntity NewInvoice(int? saved = null, string? assetId = null, PaymentStatus? recorded = null)
+    {
+        var serializer = BlobSerializer.CreateSerializer().Serializer;
+        var method = PaymentTypes.CHAIN.GetPaymentMethodId(Code);
+        var invoice = new InvoiceEntity { Id = "invoice", StoreId = "store", Status = InvoiceStatus.New, Currency = Code, Price = 0.3m };
+        invoice.AddRate(new(Code, Code), 1m);
+#pragma warning disable CS0618
+        invoice.Payments = [];
+        if (saved is { } decimals)
+        {
+            invoice.SetPaymentPrompt(method, new PaymentPrompt
+            {
+                Currency = Code,
+                Divisibility = decimals,
+                Details = JObject.FromObject(new ZanoOnChainPaymentMethodDetails { PaymentId = "pid", AssetId = assetId }, serializer)
+            });
+        }
+        if (recorded is { } status)
+        {
+            invoice.Payments.Add(new PaymentEntity
+            {
+                Id = "tx#pid",
+                PaymentMethodId = method,
+                Currency = Code,
+                Value = 0.3m,
+                Status = status,
+                InvoiceEntity = invoice,
+                Details = JToken.FromObject(new ZanoPaymentData { TransactionId = "tx", PaymentId = "pid", AssetId = assetId }, serializer)
+            });
+        }
+#pragma warning restore CS0618
+        return invoice;
+    }
+
+    // As core does it for a new invoice, and for one that is activated at the checkout.
+    private static async Task<(PaymentMethodContext Context, List<string> Logs)> CreatePromptAsync(ZanoRpcProvider rpc, InvoiceEntity invoice, int listed, bool atTheCheckout = false)
+    {
+        var logs = new InvoiceLogs();
+        var handler = new ZanoPaymentMethodHandler(Asset(listed), rpc, new ZanoStoreWalletAccess(new Approved()));
+        var context = new PaymentMethodContext(new StoreData { Id = "store" }, new StoreBlob(), new JObject(), handler, invoice, logs, null!);
+        context.Prompt.Inactive = atTheCheckout;
+        await context.BeforeFetchingRates();
+        await context.CreatePaymentPrompt(false);
+        return (context, logs.ToList().Select(log => log.Log).ToList());
+    }
+
+    private sealed class Approved : ISettingsRepository
+    {
+        public Task<T?> GetSettingAsync<T>(string? name = null) where T : class => Task.FromResult(JsonConvert.DeserializeObject<T>("""{"Allowed":true}"""));
+        public Task UpdateSetting<T>(T obj, string? name = null) where T : class => throw new NotSupportedException();
+        public Task<T> WaitSettingsChanged<T>(CancellationToken cancellationToken = default) where T : class => throw new NotSupportedException();
+    }
+
+    private sealed class TestCheck(ZanoSpecificBtcPayNetwork network) : ZanoAssetCheck
+    {
+        public ZanoSpecificBtcPayNetwork Network { get; } = network;
+        public DateTimeOffset Now { get; set; } = DateTimeOffset.UnixEpoch;
+        internal override DateTimeOffset UtcNow => Now;
+    }
+
+    private sealed class TestListener(ZanoRpcProvider rpc, CapturingLogger log)
+        : ZanoListener(null, new EventAggregator(new Logs()), rpc, Configuration(4), null, log, null, null, null)
+    {
+        public TestListener(ZanoRpcProvider rpc) : this(rpc, new CapturingLogger())
+        {
+        }
+
+        public ZanoPaymentMethodHandler Handler { get; } = new(Asset(4), rpc, null);
+        public IEnumerable<string> Warnings => log.Entries.Where(entry => entry.Level == LogLevel.Warning).Select(entry => entry.Message);
+        public List<(string InvoiceId, string Message)> InvoiceLog { get; } = [];
+        internal override Task WarnInInvoiceLogAsync(string invoiceId, string message)
+        {
+            InvoiceLog.Add((invoiceId, message));
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class CapturingLogger : ILogger<ZanoListener>
+    {
+        public List<(LogLevel Level, string Message)> Entries { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => Entries.Add((logLevel, formatter(state, exception)));
+    }
+
+    private sealed class FakeNode : HttpMessageHandler
+    {
+        public bool IsDown { get; set; }
+        public int NetworkState { get; init; } = 2;
+
+        // The reply for each asset. Null: the call fails.
+        public Dictionary<string, string?> Assets { get; } = [];
+        public Dictionary<string, int> Calls { get; } = [];
+        public int Asked(string assetId) => Calls.GetValueOrDefault(assetId);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (IsDown)
+            {
+                throw new HttpRequestException("Connection refused");
+            }
+            var payload = JObject.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            var method = payload.Value<string>("method")!;
+            Calls[method] = Calls.GetValueOrDefault(method) + 1;
+            string? reply;
+            switch (method)
+            {
+                case "getinfo":
+                    reply = $$$"""{"result":{"height":1000,"daemon_network_state":{{{NetworkState}}}}}""";
+                    break;
+                case "get_wallet_info":
+                    reply = """{"result":{"address":"Zx","current_height":999}}""";
+                    break;
+                case "make_integrated_address":
+                    reply = $$$"""{"result":{"integrated_address":"iZ{{{payload["params"]!.Value<string>("payment_id")}}}"}}""";
+                    break;
+                case "get_asset_info":
+                    var assetId = payload["params"]!.Value<string>("asset_id")!;
+                    Calls[assetId] = Calls.GetValueOrDefault(assetId) + 1;
+                    reply = Assets[assetId];
+                    break;
+                default:
+                    throw new InvalidOperationException($"Unexpected call {method}.");
+            }
+            return reply is null
+                ? new HttpResponseMessage(HttpStatusCode.InternalServerError)
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(reply) };
+        }
+    }
+}

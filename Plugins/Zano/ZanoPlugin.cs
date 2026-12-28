@@ -199,6 +199,7 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
         {
             result.ZanoConfigurationItems.Add(zanoNetwork.CryptoCode, new ZanoConfigurationItem
             {
+                Network = zanoNetwork,
                 DaemonRpcUri = daemonUri,
                 InternalWalletRpcUri = walletDaemonUri,
                 WalletDirectory = walletDaemonWalletDirectory

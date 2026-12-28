@@ -2,7 +2,6 @@ using BTCPayServer.Client;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
 using BTCPayServer.Payments;
-using BTCPayServer.Plugins.Zano;
 using BTCPayServer.Plugins.Zano.Configuration;
 using BTCPayServer.Plugins.Zano.Payments;
 using BTCPayServer.Plugins.Zano.Services;
@@ -80,7 +79,7 @@ public class ZanoListingIntegrityTests(ITestOutputHelper helper) : ZanoIntegrati
         var prompt = (await repository.GetInvoice(issued.Id)).GetPaymentPrompt(method)!;
         var details = handler.ParsePaymentPromptDetails(prompt.Details);
         var originalId = details.AssetId;
-        Assert.Equal(3, prompt.Divisibility);
+        Assert.Equal(4, prompt.Divisibility);
         var changedAsset = new string('b', 64);
         var network = handler.Network;
         var originalNetworkAsset = network.AssetId;
@@ -103,7 +102,7 @@ public class ZanoListingIntegrityTests(ITestOutputHelper helper) : ZanoIntegrati
             await listener.UpdateAllPaymentStatesForWalletGroupAsync(group, token);
             Assert.Empty((await repository.GetInvoice(issued.Id)).GetPayments(false));
 
-            rpcFixture.Wallet.Receipts = [ZanoProcessingReconciliationTests.Receipt(txId, details.PaymentId, size - 10, originalId, 1_230m)];
+            rpcFixture.Wallet.Receipts = [ZanoProcessingReconciliationTests.Receipt(txId, details.PaymentId, size - 10, originalId, 12_300m)];
             await listener.UpdateAllPaymentStatesForWalletGroupAsync(group, token);
             var payment = Assert.Single((await repository.GetInvoice(issued.Id)).GetPayments(false));
             Assert.Equal(1.23m, payment.Value);

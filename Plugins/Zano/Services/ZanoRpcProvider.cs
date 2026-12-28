@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Net.Http;
+using System.Threading;
 using System.Threading.Tasks;
 
 using BTCPayServer.Plugins.Zano.Configuration;
@@ -20,6 +22,15 @@ namespace BTCPayServer.Plugins.Zano.Services
         public ImmutableDictionary<string, JsonRpcClient> WalletRpcClients;
 
         public ConcurrentDictionary<string, ZanoSummary> Summaries { get; } = new();
+
+        // Not a part of IsAvailable: that also tells BTCPay whether the whole server is synchronized.
+        public ZanoAssetCheck Assets { get; init; } = new();
+
+        // The status update asks for the assets in the list. An open invoice can still have another one.
+        public Task AskForAssetAsync(string cryptoCode, string assetId, CancellationToken cancellationToken = default)
+            => Summaries.TryGetValue(cryptoCode, out var summary) && summary.Synced
+                ? Assets.AskAsync(DaemonRpcClients[cryptoCode], assetId, cancellationToken)
+                : Task.CompletedTask;
 
         public ZanoRpcProvider(ZanoConfiguration zanoConfiguration,
             EventAggregator eventAggregator,
@@ -99,6 +110,10 @@ namespace BTCPayServer.Plugins.Zano.Services
             catch
             {
                 summary.WalletAvailable = false;
+            }
+            if (summary.Synced && _zanoConfiguration.ZanoConfigurationItems.GetValueOrDefault(cryptoCode)?.Network is { IsNative: false } asset)
+            {
+                await Assets.AskAsync(daemonRpcClient, asset.AssetId);
             }
 
             var changed = !Summaries.ContainsKey(cryptoCode) || IsAvailable(cryptoCode) != IsAvailable(summary);
