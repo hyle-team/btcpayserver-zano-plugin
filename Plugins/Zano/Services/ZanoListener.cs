@@ -902,6 +902,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                     // zero-confirmation.
                     if (confirmations.HasValue)
                     {
+                        var blockItHad = existingDetails.BlockHeight;
                         ApplyVerifiedPlacement(existingDetails, probe.KeeperBlock.Value, confirmations.Value);
                         existing.Status = GetStatus(existingDetails, invoice.SpeedPolicy)
                             ? PaymentStatus.Settled
@@ -909,6 +910,11 @@ namespace BTCPayServer.Plugins.Zano.Services
                         if (existing.Status == PaymentStatus.Settled)
                         {
                             existingDetails.SettledAt ??= now.ToUnixTimeSeconds();
+                            if (existingDetails.BlockHeight == 0)
+                            {
+                                // In the pool. The block it had stays on record, as in HandlePaymentData.
+                                existingDetails.BlockHeight = blockItHad;
+                            }
                         }
                         existingDetails.MissingPollCount = 0;
                         QueueAlertLogged(invoice, existingDetails, ZanoPaymentReconciliationNotification.Kind.PaymentRestored, existing.Status, now);
