@@ -73,7 +73,7 @@ public class ZanoLoadUpService : IHostedService
         }
         else
         {
-            _logger.LogInformation("No password file found - using empty password");
+            _logger.LogWarning("No password file found in {WalletDirectory}, the wallet is opened with an empty password. Everybody who gets the wallet file can spend its coins", walletDir);
         }
 
         return password;

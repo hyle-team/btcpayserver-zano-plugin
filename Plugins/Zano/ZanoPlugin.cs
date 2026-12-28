@@ -196,12 +196,7 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
             return result;
         }
 
-        if (IsRemotePlainHttp(daemonUri))
-        {
-            logger.LogWarning(
-                "BTCPAY_{CryptoCode}_DAEMON_URI points at {Host} over plain HTTP. The daemon decides whether settled payments still exist on chain; use a local node or a TLS endpoint you control.",
-                NativeCryptoCode, daemonUri.Host);
-        }
+        WarnAboutRemoteEndpoints(logger, daemonUri, walletDaemonUri);
 
         foreach (var zanoNetwork in supportedNetworks)
         {
@@ -213,6 +208,22 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
             });
         }
         return result;
+    }
+
+    internal static void WarnAboutRemoteEndpoints(ILogger logger, Uri daemonUri, Uri walletDaemonUri)
+    {
+        if (IsRemotePlainHttp(daemonUri))
+        {
+            logger.LogWarning(
+                "BTCPAY_{CryptoCode}_DAEMON_URI points at {Host} over plain HTTP. The daemon decides whether settled payments still exist on chain; use a local node or a TLS endpoint you control.",
+                NativeCryptoCode, daemonUri.Host);
+        }
+        if (IsRemotePlainHttp(walletDaemonUri))
+        {
+            logger.LogWarning(
+                "BTCPAY_{CryptoCode}_WALLET_DAEMON_URI points at {Host} over plain HTTP. The plugin sends no login to the wallet, so whoever can reach this port can spend its coins. Run the wallet on this server or in a private network.",
+                NativeCryptoCode, walletDaemonUri.Host);
+        }
     }
 
     // Plain HTTP to a host that is not loopback, a private address or a single-label
