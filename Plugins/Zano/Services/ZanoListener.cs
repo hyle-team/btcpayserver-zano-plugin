@@ -1208,7 +1208,10 @@ namespace BTCPayServer.Plugins.Zano.Services
                         details.UnaccountedAt = now.ToUnixTimeSeconds();
                         details.LossEpisode++;
                         // ConfirmationCount/BlockHeight are deliberately kept: they preserve
-                        // the last known chain position for the merchant's review.
+                        // the last known chain position for the merchant's review. The wallet's
+                        // word is not: it was about that block, and the payment can only come
+                        // back in another one.
+                        details.WalletHeight = null;
                         QueueAlertLogged(invoice, details, ZanoPaymentReconciliationNotification.Kind.PaymentLost, payment.Status, now);
                         _logger.LogCritical(
                             "Zano reconciliation: settled payment lost its transaction (absent from daemon chain+pool and from wallet after {Threshold} checks) and is marked Unaccounted; invoice={InvoiceId} status={InvoiceStatus}. {AfterLoss}. Merchant alert queued (episode L{Episode}). pid={Pid} tx={Tx}",

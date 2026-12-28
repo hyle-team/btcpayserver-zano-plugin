@@ -301,6 +301,39 @@ public class ZanoWalletConfirmationTests
         }
     }
 
+    // The wallet had counted the payment in a block that was ten deep, and is normally not asked
+    // about it any more. Then the payment is lost, comes back without a block, and settles from
+    // there. The next block is a new question.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ALostPaymentThatComesBackIsCheckedInItsNextBlock(bool counted)
+    {
+        var invoice = Requires(0, Invoice(1, InvoiceStatus.Settled, PaymentStatus.Settled));
+        Assert.True(Details(invoice).WalletFinal);
+        var listener = new PassListener(new FakeRpc(), [invoice]);
+        var rpc = listener.Endpoints;
+        await listener.PollAsync(Checks);
+        AssertStatus(PaymentStatus.Unaccounted, invoice);
+        rpc.WalletReceipts.Add(Receipt(1, height: 0));
+        rpc.DaemonHeights[Tx(1)] = 0;
+        await listener.PollAsync(1);
+        AssertStatus(PaymentStatus.Settled, invoice);
+
+        const long next = AnchorHeight + 2;
+        rpc.WalletReceipts[0].Height = rpc.DaemonHeights[Tx(1)] = next;
+        if (!counted)
+        {
+            rpc.WalletLeavesOut.Add(Tx(1));
+        }
+        await listener.PollAsync(Checks);
+
+        AssertStatus(counted ? PaymentStatus.Settled : PaymentStatus.Unaccounted, invoice);
+        Assert.Equal((next, counted ? next : null), (Details(invoice).BlockHeight, Details(invoice).WalletHeight));
+        Kind[] expected = counted ? [Kind.PaymentLost, Kind.PaymentRestored] : [Kind.PaymentLost, Kind.PaymentRestored, Kind.NotCounted];
+        Assert.Equal(expected, listener.Sent.Select(s => Alert(s).EventKind));
+    }
+
     // --- after an upgrade
 
     // Outside the history without a single question to the daemon.
