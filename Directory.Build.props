@@ -1,7 +1,0 @@
-<Project>
-  <!-- One value for every project. When only some project references passed it on, MSBuild built BTCPay Server's projects twice
-       at the same time, into the same folders, and a build of the solution failed by chance. -->
-  <PropertyGroup>
-    <StaticWebAssetsEnabled>false</StaticWebAssetsEnabled>
-  </PropertyGroup>
-</Project>

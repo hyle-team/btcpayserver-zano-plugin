@@ -134,8 +134,10 @@ docker run -d --name zano_wallet \
 ```bash
 git clone --recurse-submodules https://github.com/hyle-team/btcpayserver-zano-plugin
 cd btcpayserver-zano-plugin
-dotnet build btcpay-zano-plugin.sln
+dotnet build btcpay-zano-plugin.sln -m:1
 ```
+
+`-m:1` builds one project at a time. Without it the build can fail by chance, because BTCPay Server's projects are built twice at the same time into the same folders.
 
 `Directory.Build.targets` applies the SignalR and PKCS security patches to the pinned 2.4.5 host during development and tests. Production hosts need these patches too; installing the plugin does not replace BTCPay Server dependencies.
 

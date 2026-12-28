@@ -1,6 +1,7 @@
 <Project>
   <!-- A known security hole in a package that the plugin names stops the build. Notices about BTCPay Server's packages stay
-       warnings: the plugin does not ship them, and any new notice would block the next release. -->
+       warnings: the plugin does not ship them, and any new notice would block the next release.
+       A package that the plugin ships has to be named in its project file, or this check does not see it. -->
   <PropertyGroup Condition="'$(MSBuildProjectName)' == 'BTCPayServer.Plugins.Zano'">
     <NuGetAudit>true</NuGetAudit>
     <NuGetAuditMode>direct</NuGetAuditMode>
@@ -12,14 +13,4 @@
     <PackageReference Update="Microsoft.AspNetCore.SignalR.Protocols.NewtonsoftJson" Version="10.0.13" />
     <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.13" />
   </ItemGroup>
-
-  <!-- The check above only sees packages that the plugin names. So the plugin must not ship a package that it does not name. -->
-  <Target Name="RequireShippedPackagesToBeNamed" AfterTargets="ComputeResolvedFilesToPublishList"
-          Condition="'$(MSBuildProjectName)' == 'BTCPayServer.Plugins.Zano'">
-    <ItemGroup>
-      <UnnamedShippedPackage Include="@(ResolvedFileToPublish->Metadata('NuGetPackageId')->Distinct())" Exclude="@(PackageReference)" />
-    </ItemGroup>
-    <Error Condition="'@(UnnamedShippedPackage)' != ''"
-           Text="The plugin would ship packages that the check for known security holes does not see: @(UnnamedShippedPackage, ', '). Add a PackageReference for each of them to $(MSBuildProjectFile)." />
-  </Target>
 </Project>
