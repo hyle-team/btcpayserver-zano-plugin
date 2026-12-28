@@ -284,14 +284,12 @@ namespace BTCPayServer.Plugins.Zano.Services
                 var matchedByCrypto = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
                 foreach (var ctx in perCrypto)
                 {
-                    using var candidateBudget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    candidateBudget.CancelAfter(ProbeBudgetPerPass / perCrypto.Count);
+                    using var candidateBudget = StartBudget(ProbeBudgetPerPass / perCrypto.Count, cancellationToken);
                     matchedByCrypto[ctx.CryptoCode] = await ProcessTransfersForCryptoAsync(
                         ctx, allTransfers, stats, candidateBudget.Token, cancellationToken);
                 }
 
-                using var probeBudget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                probeBudget.CancelAfter(ReconciliationBudget);
+                using var probeBudget = StartBudget(ProbeBudgetPerPass, cancellationToken);
                 await ReconcileWalletGroupAsync(walletGroup, perCrypto, allPaymentsLoaded, matchedByCrypto, daemonFollowsWalletChain,
                     stats, probeBudget.Token, cancellationToken);
 
@@ -1142,7 +1140,13 @@ namespace BTCPayServer.Plugins.Zano.Services
         // starting from where this one stopped (see _reconcileCursor); nothing is decided
         // from a skipped or cancelled probe.
         private static readonly TimeSpan ProbeBudgetPerPass = TimeSpan.FromSeconds(20);
-        internal virtual TimeSpan ReconciliationBudget => ProbeBudgetPerPass;
+
+        internal virtual CancellationTokenSource StartBudget(TimeSpan time, CancellationToken cancellationToken)
+        {
+            var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            budget.CancelAfter(time);
+            return budget;
+        }
 
         // Per wallet group: stable key of the last row a probe was issued for. Next
         // pass resumes right after it. In-memory only: it decides ORDER of work, never

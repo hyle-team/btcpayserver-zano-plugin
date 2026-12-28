@@ -182,10 +182,9 @@ internal static class ZanoPassFixture
 
         // Moves the listener's clock, for caches and windows.
         public TimeSpan ClockOffset { get; set; }
-        public TimeSpan? Budget { get; set; }
         public bool ScanIncomplete { get; set; }
         internal override DateTimeOffset UtcNow => DateTimeOffset.UtcNow + ClockOffset;
-        internal override TimeSpan ReconciliationBudget => Budget ?? base.ReconciliationBudget;
+        internal override CancellationTokenSource StartBudget(TimeSpan time, CancellationToken cancellationToken) => Endpoints.StartBudget(cancellationToken);
         public int SelectionRefreshes { get; private set; }
         internal override void ForgetSelection(ZanoWalletGroup walletGroup) => SelectionRefreshes++;
         internal override bool IsScanIncomplete(string cryptoCode) => ScanIncomplete || base.IsScanIncomplete(cryptoCode);
@@ -270,10 +269,13 @@ internal static class ZanoPassFixture
         public HashSet<string> DaemonKnows { get; } = [];
         public Dictionary<string, int> DaemonLookups { get; } = [];
 
-        // After this many lookups per pass (chain anchor aside) the daemon hangs.
+        // After this many lookups per pass (chain anchor aside) the daemon hangs, and with that
+        // the time of the pass is over. No clock is involved.
         public int? DaemonAnswersPerPass { get; set; }
         private int _daemonAnswers;
+        private CancellationTokenSource? _budget;
         public void StartPass() => _daemonAnswers = 0;
+        public CancellationTokenSource StartBudget(CancellationToken cancellationToken) => _budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         public HashSet<string> WalletStillLists { get; } = [];
         public string? AddressError { get; set; }
         public Dictionary<string, int> Calls { get; } = [];
@@ -309,7 +311,8 @@ internal static class ZanoPassFixture
                     DaemonLookups[hash] = DaemonLookups.GetValueOrDefault(hash) + 1;
                     if (hash != AnchorTx && _daemonAnswers++ >= DaemonAnswersPerPass)
                     {
-                        await Task.Delay(Timeout.Infinite, cancellationToken);
+                        _budget?.Cancel();
+                        cancellationToken.ThrowIfCancellationRequested();
                     }
                     if (DaemonFailsOn.Contains(hash))
                     {
