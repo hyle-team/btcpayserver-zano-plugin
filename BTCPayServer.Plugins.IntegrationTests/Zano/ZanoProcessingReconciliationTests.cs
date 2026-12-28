@@ -107,8 +107,10 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
         Assert.Equal(PaymentStatus.Settled, Assert.Single((await s.Server.PayTester.InvoiceRepository.GetInvoice(state.Invoice.Id)).GetPayments(false)).Status);
     }
 
+    // A daemon that is behind also says that the payment is in the pool. So its word alone changes
+    // nothing. When the wallet has lost the block too, the fifth check takes the confirmations.
     [Fact]
-    public async Task AVerifiedReturnToPoolDowngradesASettledReceiptDespiteStaleWalletHeight()
+    public async Task AReturnToThePoolCountsWhenTheWalletLostTheBlockToo()
     {
         await using var s = CreatePlaywrightTester(newDb: true);
         var state = await PrepareAsync(s);
@@ -121,11 +123,24 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
         Assert.Equal(PaymentStatus.Settled, Assert.Single((await repository.GetInvoice(state.Invoice.Id)).GetPayments(false)).Status);
 
         fixture.Daemon.Reply = "{\"result\":{\"status\":\"OK\",\"tx_info\":{\"keeper_block\":-1}}}";
+        fixture.Daemon.IncludesPayment = false;
         var restarted = await RestartAfterSettlementAsync(s, state.Invoice.Id);
-        await restarted.UpdateAllPaymentStatesForWalletGroupAsync(Group(s), token);
-        var reverted = Assert.Single((await repository.GetInvoice(state.Invoice.Id)).GetPayments(false));
+        Assert.Equal(PaymentStatus.Settled, (await PollAsync(10)).Status);
+
+        (fixture.Wallet.Waiting, fixture.Wallet.Receipts) = (fixture.Wallet.Receipts, []);
+        Assert.Equal(PaymentStatus.Settled, (await PollAsync(4)).Status);
+        var reverted = await PollAsync(1);
         Assert.Equal(PaymentStatus.Processing, reverted.Status);
         Assert.Equal(0, state.Handler.ParsePaymentDetails(reverted.Details).ConfirmationCount);
+
+        async Task<PaymentEntity> PollAsync(int polls)
+        {
+            for (var poll = 0; poll < polls; poll++)
+            {
+                await restarted.UpdateAllPaymentStatesForWalletGroupAsync(Group(s), token);
+            }
+            return Assert.Single((await repository.GetInvoice(state.Invoice.Id)).GetPayments(false));
+        }
     }
 
     [Fact]
@@ -352,9 +367,10 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
                             ["id"] = height.ToString("x64"),
                             ["prev_id"] = (height - 1).ToString("x64"),
                             ["is_orphan"] = false,
+                            // The coinbase transaction comes first, in every block.
                             ["transactions_details"] = IncludesPayment && height == InclusionHeight
-                                ? new JArray(new JObject { ["id"] = _tx })
-                                : new JArray()
+                                ? new JArray(new JObject { ["id"] = new string('c', 64) }, new JObject { ["id"] = _tx })
+                                : new JArray(new JObject { ["id"] = new string('c', 64) })
                         });
                     }
                     result = new JObject { ["result"] = new JObject { ["status"] = "OK", ["blocks"] = blocks } };
