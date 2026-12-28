@@ -64,6 +64,11 @@ Each extra asset appears under **Store Settings > Zano** with its own enable/dis
 
 ## Setup
 
+> [!WARNING]
+> The plugin sends no login to the wallet or the daemon. Whoever can reach the RPC port of the wallet (11212) can send your coins and read the recovery phrase. Keep the RPC ports on the server itself or in a private Docker network, as shown here. Never publish or forward them.
+
+If BTCPay Server runs in Docker, use the commands under [Docker](#docker) instead of steps 1 and 2. A container does not reach `127.0.0.1` of the server.
+
 ### 1. Run Zano daemon
 
 ```bash
@@ -72,7 +77,21 @@ zanod --rpc-bind-ip=127.0.0.1 --rpc-bind-port=11211
 
 ### 2. Run Zano wallet in RPC mode
 
-Create or open a wallet, then start simplewallet with RPC enabled:
+Create a wallet. The program asks for a new password:
+
+```bash
+simplewallet --generate-new-wallet /path/to/wallet
+```
+
+Show its recovery phrase, write it down and keep it in a safe place. Without the wallet file, only this phrase brings the coins back:
+
+```bash
+simplewallet --wallet-file /path/to/wallet --offline-mode show_seed
+```
+
+The program also offers a password for the phrase. If you set one, you need both to restore the wallet.
+
+Then start the wallet with RPC enabled:
 
 ```bash
 simplewallet --wallet-file /path/to/wallet \
@@ -81,13 +100,23 @@ simplewallet --wallet-file /path/to/wallet \
   --rpc-bind-ip 127.0.0.1 --rpc-bind-port 11212 --unsecure-no-auth
 ```
 
-For receive-only setups, create a watch-only wallet first:
+`--unsecure-no-auth` starts the wallet without a login. This is only safe as long as nobody else can reach the port.
 
-```bash
-simplewallet --generate-new-wallet /path/to/wallet
-# Then from the wallet prompt:
-save_watch_only /path/to/watch-only-wallet password
-```
+#### Receive-only server
+
+With a watch-only wallet, the server can receive coins but cannot send them. The wallet that can spend, and its recovery phrase, stay on another computer:
+
+1. On the other computer, create a wallet and write down its recovery phrase, as above. No daemon is needed there.
+2. On the same computer, save a watch-only copy. The program asks for the password of the wallet, then for a new password for the copy:
+
+   ```bash
+   simplewallet --wallet-file /path/to/wallet --offline-mode save_watch_only /path/to/watch-only-wallet
+   ```
+
+3. Copy only the file `watch-only-wallet` to the server.
+4. On the server, start the wallet with RPC enabled, as above, but with `--wallet-file /path/to/watch-only-wallet` and the password of the copy.
+
+To send coins, use the wallet on the other computer.
 
 ### 3. Install the plugin
 
@@ -99,9 +128,61 @@ Go to **Store Settings > Zano** to enable it and set your preferred confirmation
 
 ## Docker
 
-Connect BTCPay Server, the daemon and the wallet to the same user-defined Docker network so their container names resolve. Keep wallet RPC on that private network without publishing its port to the host. The plugin does not send wallet RPC authentication credentials, so restrict access to the BTCPay service and trusted operators.
+The Zano team publishes [an image](https://docs.zano.org/docs/build/docker/) with the daemon and the wallet, for x86-64 servers. The commands below start both in the Docker network of BTCPay Server, where only the containers of that network can reach them. BTCPay Server's own Docker installation calls this network `generated_default`. If yours has another name, replace it. `docker network ls` shows all names.
 
-The integration test Compose file provides a disposable **testnet-only** example with a pinned testnet wallet image. It is not a production deployment template. For mainnet, use binaries or an image built for mainnet and a dedicated receiving wallet. When running the services directly on one host, use the loopback bindings shown above.
+Do not add `-p` to these commands. `-p 11212:11212` opens the wallet to everybody who can reach the server, even if a firewall such as `ufw` blocks the port.
+
+Run the daemon:
+
+```bash
+docker run -d --name zanod --restart unless-stopped \
+  --network generated_default \
+  -v zanod_data:/home/zano/.Zano \
+  zanoproject/zano-full-node:2.2.3.609
+```
+
+Create a wallet. The program asks for a new password:
+
+```bash
+docker run -it --rm -v zano_wallet_data:/home/zano/.Zano \
+  --entrypoint ./simplewallet zanoproject/zano-full-node:2.2.3.609 \
+  --generate-new-wallet .Zano/wallet
+```
+
+Show its recovery phrase, write it down and keep it in a safe place:
+
+```bash
+docker run -it --rm -v zano_wallet_data:/home/zano/.Zano \
+  --entrypoint ./simplewallet zanoproject/zano-full-node:2.2.3.609 \
+  --wallet-file .Zano/wallet --offline-mode show_seed
+```
+
+For a [receive-only server](#receive-only-server), use this command instead of the last two. It puts the watch-only copy into the volume:
+
+```bash
+docker run -i --rm -v zano_wallet_data:/home/zano/.Zano \
+  --entrypoint sh zanoproject/zano-full-node:2.2.3.609 \
+  -c 'cat > .Zano/wallet' < /path/to/watch-only-wallet
+```
+
+Run the wallet. Here `0.0.0.0` only opens the port inside the Docker network. The server itself opens none:
+
+```bash
+docker run -d --name zano_wallet --restart unless-stopped \
+  --network generated_default \
+  -v zano_wallet_data:/home/zano/.Zano \
+  --entrypoint ./simplewallet zanoproject/zano-full-node:2.2.3.609 \
+  --wallet-file .Zano/wallet --password "your-password" \
+  --daemon-address zanod:11211 \
+  --rpc-bind-ip 0.0.0.0 --rpc-bind-port 11212 --unsecure-no-auth
+```
+
+For BTCPay Server, set `BTCPAY_ZANO_DAEMON_URI=http://zanod:11211` and `BTCPAY_ZANO_WALLET_DAEMON_URI=http://zano_wallet:11212`.
+
+When Zano publishes a new version, use its number instead of `2.2.3.609`. An old daemon does not follow the network after a hard fork.
+
+> [!IMPORTANT]
+> Earlier versions of this page started the wallet with `-p 11212:11212`. If you ran a main network wallet that way on a server that others can reach, its recovery phrase may be known. Closing the port is not enough, because the phrase works on any computer. Remove the container (`docker rm -f zano_wallet`), create a new wallet, and send all coins from the old wallet to it, other assets too. Invoices that are still open pay into the old wallet, so look there again later.
 
 ## Development
 
@@ -143,6 +224,7 @@ Dependency submission is optional. Enable the repository's dependency graph, the
 - **Payment detection**: Polls `get_recent_txs_and_info2` every 15 seconds; targeted RPC lookups support reconciliation. Each poll has up to 20 seconds to look payments up on the daemon: new payments first, then late and unsettled ones, then those that settled in the last 48 hours. While others wait, every fourth lookup goes to a settled payment. A slow daemon therefore mainly delays the re-checks of settled payments
 - **History window**: Each poll reads up to 2,000 recent wallet transactions. Recorded payments also receive targeted confirmation checks. After long downtime or heavy wallet activity, older payments that were never detected require manual review. Use a dedicated receiving wallet.
 - **Late payments**: A transfer that belongs to no open invoice is looked up by its integrated address, as BTCPay Server does for Bitcoin. The payment is recorded whatever the invoice's status or age, also after the Monitoring Date: an Expired invoice becomes Paid late, an Invalid or Settled one keeps its status. The first polls after installing this version do the same for every transfer in the history window, so payments that older versions missed appear then, with their usual notifications and webhooks. A payment in an asset the invoice did not ask for is not recorded
+- **Confirmation by the wallet**: A payment that needs confirmations settles only when the daemon has it in a block and the connected wallet counts it there, in the right asset and with the full amount. If the wallet has read that block and does not count the payment in 5 checks in a row, the store is notified once, and the page of the invoice names the payment. One that waits stays Processing, one that had settled without confirmations becomes Unaccounted. It settles by itself as soon as the wallet counts it. For a watch-only wallet the plugin also compares the keys of its outputs (`get_outputs`), because only the wallet with the spend key can see that two of them can be spent only once. If the wallet does not return this list within 10 seconds three times in a row, payments settle without the comparison for an hour, and the server log has a warning
 - **Reconciliation summary**: Once per hour and wallet, the server log has a `Zano reconciliation summary` line with counts of passes, lookups, inconclusive lookups and payments marked Unaccounted. It is a warning when no lookup in that hour proved anything. Counts per pass are logged at Debug.
 - **Lost payments**: A settled payment is checked for 48 hours. If its transaction disappears from the daemon and the wallet, it is marked Unaccounted after 5 checks, and the store is notified. This covers late payments too. First, the wallet's other settled payments are checked again as well, which normally happens during those 5 checks
 - **Replaced blocks**: A settled payment goes back to Processing only when its block was replaced by another one, on the daemon and in the wallet, in 5 checks in a row. That takes about 75 seconds, or longer with a slow daemon. The store is notified, and the payment settles again when it has enough confirmations. If it has them again before the fifth check, in a new block, it stays settled. A daemon that is only behind changes nothing. After a restart of the server the 5 checks begin again
