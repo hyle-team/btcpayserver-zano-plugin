@@ -173,6 +173,7 @@ internal static class ZanoPassFixture
         public List<(INotificationScope Scope, BaseNotification Notification)> Sent { get; } = [];
         public int FailSends { get; set; }
         public int FailUpdates { get; set; }
+        public Action? AfterSend { get; set; }
         public FakeRpc Endpoints { get; } = rpc;
         public InvoiceEntity[] Scanned { get; set; } = scanned;
 
@@ -254,6 +255,7 @@ internal static class ZanoPassFixture
                 throw new InvalidOperationException("store unavailable");
             }
             Sent.Add((scope, notification));
+            AfterSend?.Invoke();
             return Task.CompletedTask;
         }
     }

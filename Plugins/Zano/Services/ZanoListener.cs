@@ -1143,6 +1143,7 @@ namespace BTCPayServer.Plugins.Zano.Services
         {
             var now = UtcNow;
             var cleared = new List<PaymentEntity>();
+            var delivered = new List<string>();
             foreach (var invoiceCtx in ctx.ExpandedInvoices)
             {
                 foreach (var payment in invoiceCtx.ExistingPayments)
@@ -1155,11 +1156,13 @@ namespace BTCPayServer.Plugins.Zano.Services
                     var changed = false;
                     while (details.PendingAlerts.Count > 0)
                     {
-                        var alert = details.PendingAlerts[0];
-                        if (!await SendReconciliationNotificationAsync(BuildNotification(invoiceCtx.Invoice, details, alert)))
+                        var alert = BuildNotification(invoiceCtx.Invoice, details, details.PendingAlerts[0]);
+                        if (!_deliveredAlerts.ContainsKey(alert.Identifier) && !await SendReconciliationNotificationAsync(alert))
                         {
                             break;
                         }
+                        _deliveredAlerts[alert.Identifier] = true;
+                        delivered.Add(alert.Identifier);
                         details.PendingAlerts.RemoveAt(0);
                         changed = true;
                     }
@@ -1176,6 +1179,10 @@ namespace BTCPayServer.Plugins.Zano.Services
                 try
                 {
                     await UpdatePaymentsAsync(cleared);
+                    foreach (var identifier in delivered)
+                    {
+                        _deliveredAlerts.TryRemove(identifier, out _);
+                    }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -1183,12 +1190,16 @@ namespace BTCPayServer.Plugins.Zano.Services
                 }
                 catch (Exception ex)
                 {
-                    // The alerts ARE delivered; failing to remove the records only means
-                    // one more (de-duplicated) send attempt next pass.
+                    // The alerts ARE delivered, and _deliveredAlerts keeps the next pass from
+                    // sending them again. It only removes the records.
                     _logger.LogWarning(ex, "Zano reconciliation: could not clear delivered alert records; will retry");
                 }
             }
         }
+
+        // Alerts that were delivered and still have their record. In memory only: when the
+        // server stops before the record is gone, the alert is sent once more.
+        private readonly ConcurrentDictionary<string, bool> _deliveredAlerts = new(StringComparer.Ordinal);
 
         // Five missed polls (~75s at the default 15s poll interval) before we
         // consider a Settled invoice's tx as truly dropped from the wallet.

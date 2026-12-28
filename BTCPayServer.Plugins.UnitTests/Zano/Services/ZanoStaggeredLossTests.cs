@@ -78,6 +78,29 @@ public class ZanoStaggeredLossTests
         Assert.Contains(log.Entries, e => e.Message.Contains(outcome, StringComparison.Ordinal));
     }
 
+    // The database fails after the alert was sent, when its record is removed.
+    [Fact]
+    public async Task AnAlertWhoseRecordCouldNotBeRemovedIsNotSentAgain()
+    {
+        var lost = LostPayments(1).Single();
+        var saved = lost.Payment().Details;
+        var listener = new PassListener(new FakeRpc(), [lost]);
+        listener.AfterSend = () =>
+        {
+            saved = lost.Payment().Details.DeepClone();
+            listener.FailUpdates = 1;
+        };
+
+        await listener.RunAsync();
+        // The next poll reads the row from the database, where the record still is.
+        lost.Payment().Details = saved;
+        Assert.True(Details(lost).HasPendingAlert);
+        await listener.PollAsync(2);
+
+        Assert.Single(listener.Sent);
+        Assert.False(Details(lost).HasPendingAlert);
+    }
+
     // One that an earlier version stored. It does not say which status the invoice had.
     [Fact]
     public void ALossWithoutTheStatusNamesBothOutcomes()
