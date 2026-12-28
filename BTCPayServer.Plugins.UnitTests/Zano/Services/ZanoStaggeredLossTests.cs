@@ -1,10 +1,15 @@
+using BTCPayServer.Abstractions.Contracts;
 using BTCPayServer.Client.Models;
+using BTCPayServer.Configuration;
 using BTCPayServer.Data;
 using BTCPayServer.Plugins.Zano.Configuration;
 using BTCPayServer.Plugins.Zano.Services;
 using BTCPayServer.Services.Invoices;
 
+using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Logging;
+
+using Moq;
 
 using Xunit;
 
@@ -53,6 +58,66 @@ public class ZanoStaggeredLossTests
     }
 
     // The extra load is one lookup per payment and incident, not one per poll.
+    // The notification, and the log line next to it.
+    [Theory]
+    [InlineData(InvoiceStatus.New, "NEW invoice invoice-1 ", "The payment no longer counts, so the invoice can expire")]
+    [InlineData(InvoiceStatus.Processing, "PROCESSING invoice invoice-1 ", "The payment no longer counts, so the invoice can go back to New and expire")]
+    [InlineData(InvoiceStatus.Settled, "SETTLED invoice invoice-1 ", "The invoice stays settled")]
+    [InlineData(InvoiceStatus.Expired, "EXPIRED invoice invoice-1 ", "The invoice stays expired")]
+    [InlineData(InvoiceStatus.Invalid, "INVALID invoice invoice-1 ", "The invoice stays invalid")]
+    public async Task ALossIsDescribedForTheStatusOfItsInvoice(InvoiceStatus status, string invoice, string outcome)
+    {
+        var log = new CapturingLogger();
+        var listener = new PassListener(new FakeRpc(), LostPayments(1, status), log);
+
+        await listener.RunAsync();
+
+        var body = Body(Assert.IsType<ZanoPaymentReconciliationNotification>(Assert.Single(listener.Sent).Notification));
+        Assert.Contains(invoice, body);
+        Assert.Contains(outcome + "; review before fulfilling.", body);
+        Assert.Contains(log.Entries, e => e.Message.Contains(outcome, StringComparison.Ordinal));
+    }
+
+    // The database fails after the alert was sent, when its record is removed.
+    [Fact]
+    public async Task AnAlertWhoseRecordCouldNotBeRemovedIsNotSentAgain()
+    {
+        var lost = LostPayments(1).Single();
+        var saved = lost.Payment().Details;
+        var listener = new PassListener(new FakeRpc(), [lost]);
+        listener.AfterSend = () =>
+        {
+            saved = lost.Payment().Details.DeepClone();
+            listener.FailUpdates = 1;
+        };
+
+        await listener.RunAsync();
+        // The next poll reads the row from the database, where the record still is.
+        lost.Payment().Details = saved;
+        Assert.True(Details(lost).HasPendingAlert);
+        await listener.PollAsync(2);
+
+        Assert.Single(listener.Sent);
+        Assert.False(Details(lost).HasPendingAlert);
+    }
+
+    // One that an earlier version stored. It does not say which status the invoice had.
+    [Fact]
+    public void ALossWithoutTheStatusNamesBothOutcomes()
+    {
+        var body = Body(new() { InvoiceId = "invoice-1", EventKind = ZanoPaymentReconciliationNotification.Kind.PaymentLost });
+
+        Assert.StartsWith("Zano payment on invoice invoice-1 disappeared", body);
+        Assert.Contains("A settled invoice stays settled, an open one can go back to New and expire;", body);
+    }
+
+    private static string Body(ZanoPaymentReconciliationNotification notification)
+    {
+        var vm = new NotificationViewModel();
+        ((INotificationHandler)new ZanoPaymentReconciliationNotification.Handler(Mock.Of<LinkGenerator>(), new BTCPayServerOptions())).FillViewModel(notification, vm);
+        return vm.Body;
+    }
+
     [Fact]
     public async Task OtherPaymentsAreAskedOnceMoreWhenOneGoesMissing()
     {

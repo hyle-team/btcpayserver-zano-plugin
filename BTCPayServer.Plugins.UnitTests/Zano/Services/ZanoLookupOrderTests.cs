@@ -1,5 +1,6 @@
 using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
+using BTCPayServer.Plugins.Zano.Services;
 using BTCPayServer.Services.Invoices;
 
 using Microsoft.Extensions.Logging;
@@ -44,7 +45,7 @@ public class ZanoLookupOrderTests
 
         await listener.PollAsync(1);
 
-        Assert.Equal([Tx(4), Tx(5), Tx(3), Tx(1), Tx(2)], listener.Endpoints.PassLookups);
+        Assert.Equal([Tx(4), Tx(5), Tx(3), Tx(2), Tx(1)], listener.Endpoints.PassLookups);
     }
 
     // The oldest first: its invoice is the first to expire.
@@ -136,6 +137,84 @@ public class ZanoLookupOrderTests
 
         AssertStatus(PaymentStatus.Settled, listener.Scanned.Single(i => i.Id == "invoice-20"));
         Assert.Contains(listener.Recorded, p => p.Id.StartsWith(Tx(30), StringComparison.Ordinal));
+    }
+
+    // Somebody keeps paying a closed invoice, faster than the daemon answers. Another customer's
+    // late payment gets its turn all the same.
+    [Fact]
+    public async Task LatePaymentsAreLookedUpInTheOrderTheyArrived()
+    {
+        var listener = SlowDaemon([]);
+        listener.Database.Add(OldInvoice(1));
+        var next = 100;
+        await RunAsync(listener, passes: 3, PayInvoiceOneAgain);
+
+        Miss(listener, 2);
+        await RunAsync(listener, passes: 4, PayInvoiceOneAgain);
+
+        Assert.Contains(listener.Recorded, p => p.Id == $"{Tx(2)}#{Pid(2)}");
+
+        void PayInvoiceOneAgain()
+        {
+            for (var i = 0; i < 8; i++)
+            {
+                var transfer = Receipt(next++);
+                transfer.SubtransfersByPid[0].PaymentId = Pid(1);
+                listener.Endpoints.WalletReceipts.Insert(0, transfer);
+            }
+        }
+    }
+
+    // Ten can join a pass, and five get their turn. There are always more transfers to look up,
+    // newer and older ones, that belong to no invoice.
+    [Fact]
+    public async Task ALatePaymentThatAPassHadNoTimeForGoesFirstInTheNext()
+    {
+        var listener = SlowDaemon([]);
+        listener.Endpoints.WalletReceipts.AddRange(Enumerable.Range(1000, 400).Select(n => Receipt(n)));
+        for (var n = 1; n <= 10; n++)
+        {
+            Miss(listener, n);
+        }
+        await listener.PollAsync(1);
+        Assert.Equal(Enumerable.Range(1, LookupsPerPass).Select(Tx), listener.Endpoints.PassLookups.Take(LookupsPerPass));
+
+        listener.Endpoints.WalletReceipts.InsertRange(0, Enumerable.Range(2000, 150).Select(n => Receipt(n)));
+        await listener.PollAsync(1);
+
+        Assert.Equal(Enumerable.Range(6, LookupsPerPass).Select(Tx), listener.Endpoints.PassLookups.Take(LookupsPerPass));
+    }
+
+    // Ten can join a pass, but the daemon has time for one, and a new late payment arrives every
+    // time. The oldest and one whose first try failed must not wait for the newest for ever.
+    [Fact]
+    public void WithLittleTimeNewestOldestAndTriedStillTakeTurns()
+    {
+        var receipts = new ZanoUnmatchedReceipts();
+        var transfers = Enumerable.Range(1, 100).Select(n => Receipt(n)).ToList();
+        var joined = new List<string>();
+        var turns = new List<string>();
+        for (var pass = 0; pass < 60; pass++)
+        {
+            transfers.Insert(0, Receipt(1000 + pass));
+            var pending = receipts.Pending(transfers, new HashSet<string>()).Take(10).ToList();
+            pending.ForEach(receipts.Attempted);
+            joined.AddRange(pending.Select(r => r.Id).Except(joined));
+            var turn = joined.First(id => pending.Any(r => r.Id == id));
+            joined.Remove(turn);
+            turns.Add(turn);
+            if (turn != Id(100))
+            {
+                receipts.Done(turn);
+            }
+            pending.Where(r => r.Id != turn).ToList().ForEach(r => receipts.NotReached(r.Id));
+        }
+
+        Assert.InRange(turns.Count(id => id == Id(100)), 2, 60);
+        Assert.InRange(turns.Count(id => Enumerable.Range(85, 15).Select(Id).Contains(id)), 14, 15);
+        Assert.InRange(turns.Count(id => Enumerable.Range(1000, 60).Select(Id).Contains(id)), 14, 60);
+
+        static string Id(int n) => $"{Tx(n)}#{Pid(n)}";
     }
 
     // One transaction pays ten open invoices, or ten that are settled. That is one lookup, so the
@@ -279,7 +358,7 @@ public class ZanoLookupOrderTests
         await listener.PollAsync(1);
 
         Assert.Equal($"{Tx(101)}#{Pid(101)}", Assert.Single(listener.Recorded).Id);
-        Assert.Equal([Tx(100), Tx(101), Tx(20), Tx(21)], listener.Endpoints.PassLookups[..4]);
+        Assert.Equal([Tx(100), Tx(101), Tx(21), Tx(20)], listener.Endpoints.PassLookups[..4]);
         Assert.Contains(logger.Entries, e => e.Level == LogLevel.Error && e.Message.Contains(Tx(100), StringComparison.Ordinal));
         // The search for lost payments comes after it.
         Assert.Equal(PaymentStatus.Unaccounted, lost[0].Payment().Status);

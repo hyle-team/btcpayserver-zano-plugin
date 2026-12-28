@@ -1,5 +1,6 @@
 using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
+using BTCPayServer.Events;
 using BTCPayServer.Plugins.Zano;
 using BTCPayServer.Plugins.Zano.RPC.Models;
 using BTCPayServer.Plugins.Zano.Services;
@@ -67,6 +68,32 @@ public class ZanoLatePaymentTests
 
         Assert.Equal($"{Tx(2)}#{Pid(1)}", Assert.Single(listener.Recorded).Id);
         Assert.Empty(listener.Updated);
+    }
+
+    // BTCPay stopped after it had saved the payment and before it looked at the invoice. The
+    // payment is worth 1 ZANO.
+    [Theory]
+    [InlineData(InvoiceStatus.Expired, InvoiceExceptionStatus.None, 1, true)]
+    [InlineData(InvoiceStatus.Expired, InvoiceExceptionStatus.PaidPartial, 1, true)]
+    [InlineData(InvoiceStatus.Expired, InvoiceExceptionStatus.PaidLate, 1, false)]
+    [InlineData(InvoiceStatus.Expired, InvoiceExceptionStatus.None, 2, true)]
+    [InlineData(InvoiceStatus.Expired, InvoiceExceptionStatus.PaidPartial, 2, false)]
+    [InlineData(InvoiceStatus.Invalid, InvoiceExceptionStatus.None, 1, false)]
+    [InlineData(InvoiceStatus.Settled, InvoiceExceptionStatus.None, 1, false)]
+    public async Task AnExpiredInvoiceCatchesUpWithItsSavedPayment(InvoiceStatus status, InvoiceExceptionStatus exception, int price, bool needsUpdate)
+    {
+        var invoice = Invoice(1, status, PaymentStatus.Settled);
+        (invoice.ExceptionStatus, invoice.Price) = (exception, price);
+        invoice.UpdateTotals();
+        var listener = new PassListener(new FakeRpc { WalletReceipts = [Receipt(1)] }, [invoice]);
+        var updates = new List<string>();
+        using var subscription = listener.Events.Subscribe<InvoiceNeedUpdateEvent>(e => updates.Add(e.InvoiceId));
+
+        await listener.PollAsync(1);
+
+        Assert.Equal(needsUpdate ? [invoice.Id] : [], updates);
+        Assert.Empty(listener.Updated);
+        Assert.Empty(listener.Recorded);
     }
 
     [Fact]
@@ -163,15 +190,13 @@ public class ZanoLatePaymentTests
         Assert.Single(listener.Recorded);
     }
 
-    // Ten receipts the daemon cannot prove must not keep later ones from their turn.
+    // Ten receipts the daemon cannot prove must not keep the others from their turn. A pass
+    // takes ten, from both ends.
     [Fact]
     public async Task UnprovableReceiptsDoNotStarveTheRest()
     {
         var rpc = new FakeRpc { WalletReceipts = Enumerable.Range(1, 15).Select(n => Receipt(n)).ToList() };
-        foreach (var n in Enumerable.Range(1, ZanoListener.MaxLateInvoicesPerPass))
-        {
-            rpc.DaemonLacks.Add(Tx(n));
-        }
+        rpc.DaemonLacks.UnionWith(Enumerable.Range(1, 5).Concat(Enumerable.Range(11, 5)).Select(Tx));
         var listener = new PassListener(rpc, []);
         listener.Database.AddRange(Enumerable.Range(1, 15).Select(n => OldInvoice(n)));
 
@@ -187,6 +212,62 @@ public class ZanoLatePaymentTests
         }
         Assert.Equal(15, listener.Recorded.Select(p => p.Id).Distinct().Count());
         Assert.Equal(15, listener.Recorded.Count);
+    }
+
+    // 25 of them, and ten per pass. A second try can come before the last first one.
+    [Fact]
+    public async Task ReceiptsThatCannotBeProvenTakeTurns()
+    {
+        var receipts = Enumerable.Range(1, 25).ToArray();
+        var rpc = new FakeRpc { WalletReceipts = receipts.Select(n => Receipt(n)).ToList() };
+        rpc.DaemonLacks.UnionWith(receipts.Select(Tx));
+        var listener = new PassListener(rpc, []);
+        listener.Database.AddRange(receipts.Select(n => OldInvoice(n)));
+
+        await listener.PollAsync(10);
+
+        Assert.All(receipts, n => Assert.InRange(rpc.DaemonLookups[Tx(n)], 3, 5));
+    }
+
+    // More transfers arrive than a pass looks up (100, or 10 invoices), for as long as it takes.
+    // An older payment has to be found all the same, also when its first try failed.
+    [Theory]
+    [InlineData(150, false, false)]
+    [InlineData(150, false, true)]
+    [InlineData(20, true, false)]
+    [InlineData(20, true, true)]
+    public async Task NewTransfersDoNotKeepAnOlderPaymentWaiting(int perPoll, bool toInvoices, bool firstTryFails)
+    {
+        var rpc = new FakeRpc();
+        var listener = new PassListener(rpc, []);
+        listener.Database.Add(OldInvoice(1));
+        Arrive(2, 20);
+        rpc.WalletReceipts.Insert(0, Receipt(1));
+        if (firstTryFails)
+        {
+            rpc.DaemonLacks.Add(Tx(1));
+        }
+
+        for (var poll = 1; poll <= 12 && listener.Recorded.All(p => p.InvoiceDataId != "invoice-1"); poll++)
+        {
+            Arrive(poll * 1000, perPoll);
+            await listener.PollAsync(1);
+            if (rpc.DaemonLookups.ContainsKey(Tx(1)))
+            {
+                rpc.DaemonLacks.Clear();
+            }
+        }
+
+        Assert.Contains(listener.Recorded, p => p.InvoiceDataId == "invoice-1");
+
+        void Arrive(int first, int count)
+        {
+            rpc.WalletReceipts.InsertRange(0, Enumerable.Range(first, count).Select(n => Receipt(n)));
+            if (toInvoices)
+            {
+                listener.Database.AddRange(Enumerable.Range(first, count).Select(n => OldInvoice(n)));
+            }
+        }
     }
 
     // With no invoice to scan, only a page that holds something new leads to the next one.

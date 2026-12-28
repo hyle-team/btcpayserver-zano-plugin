@@ -165,17 +165,19 @@ internal static class ZanoPassFixture
 
     // Runs real passes; invoices, payment writes and notifications stay in memory. scanned
     // is what core and the reconciliation selection return, Database what a lookup finds.
-    public sealed class PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener> logger, string[] moreAssets, ZanoSpecificBtcPayNetwork[] networks, ZanoRpcProvider provider)
-        : ZanoListener(null, new EventAggregator(new Logs()), provider, Configuration(moreAssets),
+    public sealed class PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener> logger, string[] moreAssets, ZanoSpecificBtcPayNetwork[] networks, ZanoRpcProvider provider, EventAggregator events)
+        : ZanoListener(null, events, provider, Configuration(moreAssets),
             new BTCPayNetworkProvider(networks, new NBXplorerNetworkProvider(ChainName.Regtest), new Logs()), logger,
             new PaymentMethodHandlerDictionary(networks.Select(network => new ZanoPaymentMethodHandler(network, provider, null))), null, null)
     {
         public PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener>? logger = null, params string[] moreAssets)
             : this(rpc, scanned, logger ?? new CapturingLogger(), moreAssets,
                 moreAssets.Prepend("ZANO").Select(code => new ZanoSpecificBtcPayNetwork { CryptoCode = code, Divisibility = 12, AssetId = AssetId(code), IsNative = code == "ZANO" }).ToArray(),
-                Rpc(rpc, moreAssets))
+                Rpc(rpc, moreAssets), new(new Logs()))
         {
         }
+
+        public EventAggregator Events { get; } = events;
 
         public List<PaymentEntity> Updated { get; } = [];
         public List<(INotificationScope Scope, BaseNotification Notification)> Sent { get; } = [];
@@ -201,6 +203,7 @@ internal static class ZanoPassFixture
             SpentOutputs = outputs;
             return Task.CompletedTask;
         }
+        public Action? AfterSend { get; set; }
         public FakeRpc Endpoints { get; } = rpc;
         public ILogger<ZanoListener> Log { get; } = logger;
         public InvoiceEntity[] Scanned { get; set; } = scanned;
@@ -309,6 +312,7 @@ internal static class ZanoPassFixture
                 throw new InvalidOperationException("store unavailable");
             }
             Sent.Add((scope, notification));
+            AfterSend?.Invoke();
             return Task.CompletedTask;
         }
     }
@@ -334,6 +338,13 @@ internal static class ZanoPassFixture
         // The daemon's block of a transaction, when it is another one than in the wallet. 0 is
         // the pool.
         public Dictionary<string, long> DaemonHeights { get; } = [];
+
+        // The address of the daemon leads to two nodes. One answers about these transactions:
+        // the pool (-1), or null when it does not know them. The blocks come from the other one.
+        public Dictionary<string, long?> OtherNode { get; } = [];
+
+        // The wallet's newest block. It can be behind as well.
+        public long WalletReadUpTo { get; set; } = WalletHeight;
 
         // Their block was replaced. The wallet lists them as waiting, with their old height.
         public HashSet<string> WalletLostBlockOf { get; } = [];
@@ -392,9 +403,17 @@ internal static class ZanoPassFixture
             }
         }
 
-        // The next question about these transactions, or "block" and a height, hangs until the
-        // time of that step is over.
+        // The next question about these transactions, about "block" and a height, or about the
+        // "wallet height" hangs until the time of that step is over.
         public HashSet<string> DaemonHangsOnceOn { get; } = [];
+        private void Hang(bool hangs, CancellationToken cancellationToken)
+        {
+            if (hangs)
+            {
+                _budget?.Cancel();
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+        }
         // Payments in block AnchorHeight that are older than the history window, of 1 unless
         // WalletCounts says otherwise, in ZANO or another asset.
         public HashSet<string> WalletStillLists { get; } = [];
@@ -410,7 +429,6 @@ internal static class ZanoPassFixture
 
         public HashSet<string> WalletPaidItself { get; } = [];
 
-        public long WalletReadUpTo { get; set; } = WalletHeight;
         public string WalletAddress { get; set; } = "ZxWallet";
         public bool WatchOnly { get; set; }
 
@@ -499,6 +517,13 @@ internal static class ZanoPassFixture
                     body = new { result = HistoryPage(rows[true].ToList(), rows[false].ToList(), parameters.Value<int>("offset"), parameters.Value<int>("count")) };
                     break;
                 case "get_wallet_info":
+                    // The check of the wallet asks first, and the lookups when that had no answer.
+                    if (DaemonHangsOnceOn.Contains("wallet height") && _walletBudget is { IsCancellationRequested: false })
+                    {
+                        _walletBudget.Cancel();
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+                    Hang(DaemonHangsOnceOn.Remove("wallet height"), cancellationToken);
                     body = new { result = new { address = WalletAddress, current_height = WalletReadUpTo, is_whatch_only = WatchOnly } };
                     break;
                 case "get_bulk_payments":
@@ -541,23 +566,21 @@ internal static class ZanoPassFixture
                         PassLookups.Add(hash);
                         SpendTime(DaemonHangsOn.Contains(hash), cancellationToken);
                     }
-                    if (DaemonHangsOnceOn.Remove(hash) || (hash != AnchorTx && _daemonAnswers++ >= DaemonAnswersPerPass))
-                    {
-                        _budget?.Cancel();
-                        cancellationToken.ThrowIfCancellationRequested();
-                    }
+                    Hang(DaemonHangsOnceOn.Remove(hash) || (hash != AnchorTx && _daemonAnswers++ >= DaemonAnswersPerPass), cancellationToken);
                     if (DaemonFailsOn.Contains(hash))
                     {
                         body = new { result = new { status = "BUSY" } };
                         break;
                     }
-                    body = DaemonHas(hash)
-                        ? new { result = new { status = "OK", tx_info = new { id = DaemonConfuses.Contains(hash) ? OtherAsset : hash, keeper_block = KeeperBlock(hash) } } }
+                    long? keeperBlock = DaemonHas(hash) ? KeeperBlock(hash) : null;
+                    body = OtherNode.GetValueOrDefault(hash, keeperBlock) is { } keeper
+                        ? new { result = new { status = "OK", tx_info = new { id = DaemonConfuses.Contains(hash) ? OtherAsset : hash, keeper_block = keeper } } }
                         : new { error = new { code = -14, message = "tx is not found" } };
                     break;
                 case "get_blocks_details":
                     var start = parameters.Value<long>("height_start");
-                    SpendTime(DaemonHangsOnceOn.Remove($"block {start}"), cancellationToken);
+                    Hang(DaemonHangsOnceOn.Remove($"block {start}"), cancellationToken);
+                    SpendTime(false, cancellationToken);
                     body = new
                     {
                         result = new

@@ -34,7 +34,8 @@ namespace BTCPayServer.Plugins.Zano.Services
     //   - A transaction has one turn, however many invoices it pays.
     //   - While others wait, every fourth lookup goes to a settled payment, and every eighth to
     //     steps 2 and 3.
-    //   - Within a kind, the one whose last turn is longest ago goes first.
+    //   - Within a kind, the one that waits longest goes first: since it was first seen, or
+    //     since its last turn.
     //   - When the time runs out in step 3, the next pass goes on with the kind after that one.
     //   - A lookup gives up its place only for an answer or after a whole pass. When it is cut
     //     short in step 2 as well, it starts the next pass.
@@ -47,11 +48,12 @@ namespace BTCPayServer.Plugins.Zano.Services
         private const int OthersPerSettled = 3;
         private const int OthersPerRepeated = 7;
         private const int MaxRemembered = 10_000;
-        private readonly Dictionary<string, long> _lastTurn = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, long> _waitsSince = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _hadTurn = new(StringComparer.OrdinalIgnoreCase);
         private readonly List<ZanoLookup> _waiting = [];
         private ZanoLookup _interrupted;
-        private long _turns;
-        private long _turnsBeforePass;
+        private long _clock;
+        private bool _turnInPass;
         private int _sinceSettled;
         private int _sinceRepeated;
 
@@ -70,19 +72,24 @@ namespace BTCPayServer.Plugins.Zano.Services
             {
                 _sinceSettled = 0;
             }
-            _turnsBeforePass = _turns;
-            if (_lastTurn.Count > MaxRemembered)
+            _turnInPass = false;
+            if (_waitsSince.Count > MaxRemembered)
             {
                 var current = lookups.Select(l => l.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                foreach (var key in _lastTurn.Keys.Where(k => !current.Contains(k)).ToList())
+                _hadTurn.IntersectWith(current);
+                foreach (var key in _waitsSince.Keys.Where(k => !current.Contains(k)).ToList())
                 {
-                    _lastTurn.Remove(key);
+                    _waitsSince.Remove(key);
                 }
             }
+            foreach (var lookup in lookups.Reverse())
+            {
+                _waitsSince.TryAdd(lookup.Key, ++_clock);
+            }
 
-            var arrived = new Queue<ZanoLookup>(lookups.Where(NeverLookedUp).Reverse());
-            var repeated = new Queue<ZanoLookup>(lookups.Where(IsRepeated).OrderBy(Rank).ThenBy(LastTurn));
-            var settled = new Queue<ZanoLookup>(lookups.Where(l => l.Kind == ZanoLookupKind.Settled).OrderBy(LastTurn));
+            var arrived = new Queue<ZanoLookup>(lookups.Where(NeverLookedUp).OrderBy(WaitsSince));
+            var repeated = new Queue<ZanoLookup>(lookups.Where(IsRepeated).OrderBy(Rank).ThenBy(WaitsSince));
+            var settled = new Queue<ZanoLookup>(lookups.Where(l => l.Kind == ZanoLookupKind.Settled).OrderBy(WaitsSince));
             _waiting.Clear();
             var (sinceSettled, sinceRepeated) = (_sinceSettled, _sinceRepeated);
             while (_waiting.Count < lookups.Count)
@@ -104,13 +111,15 @@ namespace BTCPayServer.Plugins.Zano.Services
             _sinceSettled = lookup.Kind == ZanoLookupKind.Settled ? 0 : _sinceSettled + 1;
             _sinceRepeated = IsRepeated(lookup) ? 0 : _sinceRepeated + 1;
             _waiting.Remove(lookup);
-            _lastTurn[lookup.Key] = ++_turns;
+            _waitsSince[lookup.Key] = ++_clock;
+            _hadTurn.Add(lookup.Key);
+            _turnInPass = true;
         }
 
         // The time of the pass ran out during this lookup.
         public void CutShort(ZanoLookup lookup)
         {
-            if (_turns == _turnsBeforePass)
+            if (!_turnInPass)
             {
                 // It had the whole pass. The others must not wait for it any longer.
                 TookTurn(lookup);
@@ -125,11 +134,11 @@ namespace BTCPayServer.Plugins.Zano.Services
             }
         }
 
-        private bool NeverLookedUp(ZanoLookup lookup) => lookup.Kind == ZanoLookupKind.New && !_lastTurn.ContainsKey(lookup.Key);
+        private bool NeverLookedUp(ZanoLookup lookup) => lookup.Kind == ZanoLookupKind.New && !_hadTurn.Contains(lookup.Key);
 
         private bool IsRepeated(ZanoLookup lookup) => lookup.Kind != ZanoLookupKind.Settled && !NeverLookedUp(lookup);
 
-        private long LastTurn(ZanoLookup lookup) => _lastTurn.GetValueOrDefault(lookup.Key);
+        private long WaitsSince(ZanoLookup lookup) => _waitsSince[lookup.Key];
 
         private int Rank(ZanoLookup lookup)
         {
