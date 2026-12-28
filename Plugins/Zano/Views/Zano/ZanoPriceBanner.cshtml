@@ -1,0 +1,26 @@
+@using BTCPayServer.Client
+@using BTCPayServer.Plugins.Zano.Services
+@using Microsoft.AspNetCore.Authorization
+@inject ZanoPriceNotices PriceNotices
+@inject IAuthorizationService AuthorizationService
+@{
+    // Part of every page of the back office. While nothing is odd, it ends here.
+    if (PriceNotices.Shown is not { } shown)
+    {
+        return;
+    }
+    var storeId = Context.GetNavStoreData()?.Id;
+    var visible = (await AuthorizationService.AuthorizeAsync(User, null, Policies.CanModifyServerSettings)).Succeeded
+                  || (storeId is not null && shown.StoreIds.Contains(storeId)
+                      && (await AuthorizationService.AuthorizeAsync(User, storeId, Policies.CanModifyStoreSettings)).Succeeded);
+}
+@if (visible)
+{
+    @* BTCPay's fixed top bar lies over this place of the page, so the notice moves down by the height of the bar. Beside the menu a page grows with
+       a wide table, such as the list of users. So the notice gets the width that can be seen. *@
+    <style>
+        #ZanoPriceNotice { top: var(--global-nav-height); z-index: 1022; }
+        @@media (min-width: 992px) { #ZanoPriceNotice { max-width: calc(100vw - var(--sidebar-width) - var(--btcpay-scrollbar-width) - 2rem); } }
+    </style>
+    <div class="alert alert-warning position-relative m-3" role="alert" id="ZanoPriceNotice">@shown.Text</div>
+}

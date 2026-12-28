@@ -11,22 +11,26 @@ namespace BTCPayServer.Plugins.Zano.Services;
 // cannot say "or", so the replacement has to be inside the source.
 public class ZanoExplorerRateProvider : IRateProvider
 {
+    internal const string Id = "zanoexplorer";
+
     // Without a price, every new invoice asks at once. They share the result of one round for this time.
     internal static readonly TimeSpan Pause = TimeSpan.FromSeconds(10);
 
     private readonly ZanoExplorerPrice _explorer;
     private readonly ZanoCoinPaprikaRateProvider _coinPaprika;
+    private readonly ZanoPriceWatch _watch;
     private readonly SharedCall<ZanoPriceAnswer> _round;
     private bool _explorerFailed;
 
-    public ZanoExplorerRateProvider(ZanoExplorerPrice explorer, ZanoCoinPaprikaRateProvider coinPaprika, TimeProvider time)
+    public ZanoExplorerRateProvider(ZanoExplorerPrice explorer, ZanoCoinPaprikaRateProvider coinPaprika, ZanoPriceWatch watch, TimeProvider time)
     {
         _explorer = explorer;
         _coinPaprika = coinPaprika;
+        _watch = watch;
         _round = new SharedCall<ZanoPriceAnswer>(AskAsync, Pause, time);
     }
 
-    public RateSourceInfo RateSourceInfo => new("zanoexplorer", "Zano (explorer, CoinPaprika as fallback)", ZanoExplorerPrice.Url);
+    public RateSourceInfo RateSourceInfo => new(Id, "Zano (explorer, CoinPaprika as fallback)", ZanoExplorerPrice.Url);
 
     public async Task<PairRate[]> GetRatesAsync(CancellationToken cancellationToken) => (await _round.GetAsync(cancellationToken)).ToRates();
 
@@ -36,13 +40,15 @@ public class ZanoExplorerRateProvider : IRateProvider
         var replacement = _explorerFailed ? _coinPaprika.AskAsync() : null;
         var explorer = await _explorer.AskAsync();
         _explorerFailed = !explorer.IsUsable;
-        if (explorer.IsUsable)
+        var result = explorer;
+        if (!explorer.IsUsable)
         {
-            return explorer;
+            var coinPaprika = await (replacement ?? _coinPaprika.AskAsync());
+            result = coinPaprika.IsUsable
+                ? coinPaprika
+                : new ZanoPriceAnswer(0m, $"Zano's explorer: {explorer.Problem}, CoinPaprika: {coinPaprika.Problem}");
         }
-        var coinPaprika = await (replacement ?? _coinPaprika.AskAsync());
-        return coinPaprika.IsUsable
-            ? coinPaprika
-            : new ZanoPriceAnswer(0m, $"Zano's explorer: {explorer.Problem}, CoinPaprika: {coinPaprika.Problem}");
+        _watch.Follow(explorer, result);
+        return result;
     }
 }

@@ -99,8 +99,11 @@ internal sealed class FakePriceServices(TestClock clock) : HttpMessageHandler
 
     public ZanoCoinPaprikaRateProvider CoinPaprikaProvider() => new(Client(), clock);
 
-    public ZanoExplorerRateProvider ExplorerProvider(ZanoCoinPaprikaRateProvider? coinPaprika = null) =>
-        new(new ZanoExplorerPrice(Client(), clock), coinPaprika ?? CoinPaprikaProvider(), clock);
+    public ZanoExplorerRateProvider ExplorerProvider(ZanoCoinPaprikaRateProvider? coinPaprika = null, ZanoPriceWatch? watch = null)
+    {
+        coinPaprika ??= CoinPaprikaProvider();
+        return new(new ZanoExplorerPrice(Client(), clock), coinPaprika, watch ?? new ZanoPriceWatch(coinPaprika, clock), clock);
+    }
 
     // Only the clock of the test ends a call. HttpClient's own limit runs on real time.
     private HttpClient Client() => new(this, false) { Timeout = Timeout.InfiniteTimeSpan };

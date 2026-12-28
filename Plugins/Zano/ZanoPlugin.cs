@@ -50,7 +50,7 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
             CryptoCode = NativeCryptoCode,
             DisplayName = "Zano",
             Divisibility = ZanoAssets.NativeDecimals,
-            DefaultRateRules = ZanoAssetDefinition.BuildRateRules(NativeCryptoCode, "zanoexplorer(ZANO_USD)", []),
+            DefaultRateRules = ZanoAssetDefinition.BuildRateRules(NativeCryptoCode, $"{ZanoExplorerRateProvider.Id}(ZANO_USD)", []),
             CryptoImagePath = "zano.svg",
             UriScheme = "zano",
             AssetId = ZanoAssets.NativeAssetId,
@@ -60,6 +60,10 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
 
         services.TryAddSingleton(TimeProvider.System);
         services.AddSingleton<ZanoExplorerPrice>();
+        services.AddSingleton<ZanoPriceWatch>();
+        services.AddScheduledTask<ZanoPriceNotices>(TimeSpan.FromMinutes(1));
+        services.AddSingleton<INotificationHandler, ZanoPriceNotification.Handler>();
+        services.AddUIExtension("layout-banner", "/Views/Zano/ZanoPriceBanner.cshtml");
         services.AddRateProvider<ZanoExplorerRateProvider>();
         services.AddSingleton<ZanoCoinPaprikaRateProvider>();
         services.AddSingleton<IRateProvider>(provider => provider.GetRequiredService<ZanoCoinPaprikaRateProvider>());
