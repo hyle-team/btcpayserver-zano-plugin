@@ -125,7 +125,7 @@ docker run -d --name zano_wallet \
 
 ### Requirements
 
-- .NET SDK 10.0.402 or later (BTCPay Server 2.4.5 or later)
+- .NET SDK 10.0.400 or later (BTCPay Server 2.4.5 or later)
 - Git
 - Docker and Docker Compose
 
