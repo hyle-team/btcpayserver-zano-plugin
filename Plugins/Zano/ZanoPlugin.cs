@@ -50,11 +50,7 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
             CryptoCode = NativeCryptoCode,
             DisplayName = "Zano",
             Divisibility = ZanoAssets.NativeDecimals,
-            DefaultRateRules = new[]
-            {
-                    "ZANO_USD = zanoexplorer(ZANO_USD)",
-                    "ZANO_X = ZANO_USD * USD_X"
-                },
+            DefaultRateRules = ZanoAssetDefinition.BuildRateRules(NativeCryptoCode, "zanoexplorer(ZANO_USD)", []),
             CryptoImagePath = "zano.svg",
             UriScheme = "zano",
             AssetId = ZanoAssets.NativeAssetId,
@@ -78,6 +74,7 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
         };
 
         var extraAssets = ParseExtraAssets(configuration, pluginServices);
+        var priced = new List<string> { nativeNetwork.CryptoCode };
         foreach (var asset in extraAssets)
         {
             var caNetwork = new ZanoSpecificBtcPayNetwork()
@@ -85,7 +82,7 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
                 CryptoCode = asset.CryptoCode,
                 DisplayName = asset.DisplayName,
                 Divisibility = asset.Decimals,
-                DefaultRateRules = asset.BuildDefaultRateRules(),
+                DefaultRateRules = asset.BuildDefaultRateRules(priced),
                 CryptoImagePath = "zano.svg",
                 UriScheme = "zano",
                 AssetId = asset.AssetId,
@@ -93,6 +90,10 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
                 IsNative = false
             };
             RegisterNetwork(services, caNetwork, blockExplorerLink);
+            if (caNetwork.DefaultRateRules.Length > 0)
+            {
+                priced.Add(caNetwork.CryptoCode);
+            }
             currencyData.Add(new() { Code = caNetwork.CryptoCode, Name = caNetwork.DisplayName, Divisibility = caNetwork.Divisibility, Symbol = caNetwork.AssetTicker, Crypto = true });
         }
 

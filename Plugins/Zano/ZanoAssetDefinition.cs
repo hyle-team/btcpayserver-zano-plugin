@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 
 namespace BTCPayServer.Plugins.Zano;
 
@@ -26,20 +27,14 @@ public class ZanoAssetDefinition
     // crypto code concatenated; the ticker is still surfaced via AssetTicker/DisplayName.
     public string CryptoCode => $"ZANO{Ticker}";
 
-    public string[] BuildDefaultRateRules()
+    // pricedBefore: the crypto codes of ZANO and of the assets with a price that are registered before this one.
+    public string[] BuildDefaultRateRules(IEnumerable<string> pricedBefore)
     {
         return RateMode switch
         {
             ZanoAssetRateMode.None => Array.Empty<string>(),
-            ZanoAssetRateMode.PeggedUsd => new[]
-            {
-                $"{CryptoCode}_X = USD_X"
-            },
-            ZanoAssetRateMode.FixedUsd => new[]
-            {
-                $"{CryptoCode}_USD = {RateParam}",
-                $"{CryptoCode}_X = {CryptoCode}_USD * USD_X"
-            },
+            ZanoAssetRateMode.PeggedUsd => BuildRateRules(CryptoCode, "1", pricedBefore),
+            ZanoAssetRateMode.FixedUsd => BuildRateRules(CryptoCode, RateParam, pricedBefore),
             // coingecko ids frequently contain hyphens (e.g. "wrapped-bitcoin"), which
             // BTCPay's rate-rule parser rejects as InvalidCurrencyIdentifier. Until we
             // add a per-asset coingecko symbol mapping, fall back to no default rule —
@@ -48,6 +43,27 @@ public class ZanoAssetDefinition
             _ => Array.Empty<string>()
         };
     }
+
+    // BTCPay takes any code as the currency of an invoice. Its Kraken source has these coins in dollars, but the default rules have no Bitcoin
+    // price for them.
+    private static readonly string[] CoinsInDollars =
+    [
+        "ADA", "ALGO", "ATOM", "AVAX", "BCH", "DAI", "DASH", "DOT", "ETC", "ETH", "FIL", "LINK", "PAXG", "PYUSD", "SOL", "TRX", "USDC", "USDT",
+        "XAUT", "XLM", "XRP", "ZEC"
+    ];
+
+    // The way to other currencies leads through Bitcoin. BTCPay has a Bitcoin price for every currency that it recommends a source for, but
+    // hardly any source has a price between the dollar and another currency. The dollar price of Bitcoin is always Kraken's, as for Litecoin and
+    // Monero, because an exchange that a store prefers may have Bitcoin in the currency of its own country only. The rules know no "or", so each
+    // coin with another way has a line of its own. ZANO and its assets have a price in each other without Bitcoin.
+    internal static string[] BuildRateRules(string cryptoCode, string usdPrice, IEnumerable<string> pricedBefore) =>
+    [
+        $"{cryptoCode}_USD = {usdPrice}",
+        $"{cryptoCode}_BTC = {cryptoCode}_USD / kraken(BTC_USD)",
+        $"{cryptoCode}_X = {cryptoCode}_BTC * BTC_X",
+        .. CoinsInDollars.Select(coin => $"{cryptoCode}_{coin} = {cryptoCode}_USD / kraken({coin}_USD)"),
+        .. pricedBefore.Select(other => $"{other}_{cryptoCode} = {other}_USD / {cryptoCode}_USD")
+    ];
 
     // Strict parse: throws FormatException on the first invalid row or duplicate. Kept for
     // callers/tests that want fail-fast validation of a single known-good config string.
