@@ -18,19 +18,21 @@ public class ZanoWalletOutputsTests
     private const string Zano = ZanoAssets.NativeAssetId;
 
     // The fields and the format of a real answer (wallet 2.2.3.608).
-    private static string Output(long id, int key, int tx, string amount = "5", string asset = Zano, bool spent = false) => $$"""
+    private static string Output(long id, int key, int tx, string amount = "5", string asset = Zano, int spentHeight = 0, int index = 0) => $$"""
         {
               "amount": {{amount}}, "asset_id": "{{asset}}", "block_height": 1159, "block_timestamp": 1798468011, "flags": 0,
               "global_index": 4711, "key_image": "{{new string('0', 64)}}", "native_coin": {{(asset == Zano ? "true" : "false")}}, "out_id": {{id}},
-              "pub_key": "{{key:x64}}", "spendable": true, "spent": {{(spent ? "true" : "false")}}, "spent_height": 0, "tx_id": "{{Tx(tx)}}", "tx_out_index": 0
+              "pub_key": "{{key:x64}}", "spendable": true, "spent": {{(spentHeight > 0 ? "true" : "false")}}, "spent_height": {{spentHeight}}, "tx_id": "{{Tx(tx)}}", "tx_out_index": {{index}}
             }
         """;
 
     private static string Answer(params string[] outputs) => $$"""{ "id": 0, "jsonrpc": "2.0", "result": { "outputs": [{{string.Join(",", outputs)}}] } }""";
 
-    private static Task<ZanoWalletOutputs> ReadAsync(string answer, params int[] transactions)
+    private static Task<ZanoWalletOutputs> ReadAsync(string answer, params int[] transactions) => ReadAsync(answer, [], transactions);
+
+    private static Task<ZanoWalletOutputs> ReadAsync(string answer, Dictionary<string, string> spent, params int[] transactions)
         => ZanoWalletOutputs.ReadAsync(new JsonRpcClient(new Uri("http://wallet.invalid/"), new HttpClient(new Canned(answer))),
-            transactions.Select(Tx).ToHashSet(StringComparer.OrdinalIgnoreCase), TestContext.Current.CancellationToken);
+            transactions.Select(Tx).ToHashSet(StringComparer.OrdinalIgnoreCase), spent, TestContext.Current.CancellationToken);
 
     [Fact]
     public async Task OnlyTheLaterOfTwoOutputsWithOneKeyIsRepeated()
@@ -38,13 +40,14 @@ public class ZanoWalletOutputsTests
         var outputs = await ReadAsync(Answer(Output(0, key: 1, tx: 1), Output(1, key: 2, tx: 2, "7"), Output(2, key: 1, tx: 3, "9"), Output(3, key: 3, tx: 3, "11")));
 
         Assert.Equal([0m, 0m, 9m], new[] { 1, 2, 3 }.Select(tx => outputs.RepeatedAmount(Tx(tx), Zano)));
-        Assert.Equal((4, 0L), (outputs.Count, outputs.Removed));
+        Assert.Equal((4, 0L), (outputs.Count, outputs.RemovedUnseen));
+        Assert.Empty(outputs.NewlySpent);
     }
 
     [Fact]
     public async Task TheFirstOneMayBeSpentOrOfAnotherAsset()
     {
-        var outputs = await ReadAsync(Answer(Output(0, key: 1, tx: 1, spent: true), Output(1, key: 2, tx: 2, asset: OtherAsset), Output(2, key: 1, tx: 3), Output(3, key: 2, tx: 4)));
+        var outputs = await ReadAsync(Answer(Output(0, key: 1, tx: 1, spentHeight: 1160), Output(1, key: 2, tx: 2, asset: OtherAsset), Output(2, key: 1, tx: 3), Output(3, key: 2, tx: 4)));
 
         Assert.Equal(5, outputs.RepeatedAmount(Tx(3), Zano));
         Assert.Equal(5, outputs.RepeatedAmount(Tx(4), Zano));
@@ -71,7 +74,35 @@ public class ZanoWalletOutputsTests
     // The wallet gives every output its own number and keeps it when others are removed.
     [Fact]
     public async Task RemovedOutputsAreNoticed()
-        => Assert.Equal(6, (await ReadAsync(Answer(Output(2, 1, 1), Output(3, 2, 2), Output(8, 3, 3)))).Removed);
+        => Assert.Equal(6, (await ReadAsync(Answer(Output(2, 1, 1), Output(3, 2, 2), Output(8, 3, 3)))).RemovedUnseen);
+
+    // The key of a spent output is used up. Another output with it never counts, wherever it is
+    // in the list, and whether the spent one is still there or not.
+    [Fact]
+    public async Task SpentOutputsAreRemembered()
+    {
+        var spent = (await ReadAsync(Answer(Output(0, 1, 1, spentHeight: 1160, index: 3), Output(1, 2, 2)))).NewlySpent;
+        Assert.Equal(("0000000000000001", $"{Tx(1)[^16..]}:3"), (Assert.Single(spent).Key, Assert.Single(spent).Value));
+
+        var stillListed = await ReadAsync(Answer(Output(0, 1, 1, spentHeight: 1160, index: 3), Output(1, 2, 2), Output(2, 1, 3)), spent);
+        Assert.Equal([0m, 0m, 5m], new[] { 1, 2, 3 }.Select(tx => stillListed.RepeatedAmount(Tx(tx), Zano)));
+        Assert.Equal((0, 0L), (stillListed.NewlySpent.Count, stillListed.RemovedUnseen));
+
+        var removed = await ReadAsync(Answer(Output(1, 2, 2), Output(2, 1, 3), Output(3, 1, 4), Output(4, 1, 1, index: 4)), spent);
+        Assert.Equal([5m, 0m, 5m, 5m], new[] { 1, 2, 3, 4 }.Select(tx => removed.RepeatedAmount(Tx(tx), Zano)));
+        Assert.Equal((0, 0L), (removed.NewlySpent.Count, removed.RemovedUnseen));
+    }
+
+    // When the last outputs are removed, the wallet uses their numbers again.
+    [Fact]
+    public async Task TheNumbersOfRemovedOutputsCanComeBack()
+    {
+        var spent = (await ReadAsync(Answer(Output(0, 1, 1, spentHeight: 1160), Output(1, 2, 2, spentHeight: 1161)))).NewlySpent;
+
+        var outputs = await ReadAsync(Answer(Output(0, 1, 3), Output(1, 4, 4)), spent);
+
+        Assert.Equal((5, 0, 0L), (outputs.RepeatedAmount(Tx(3), Zano), outputs.RepeatedAmount(Tx(4), Zano), outputs.RemovedUnseen));
+    }
 
     [Fact]
     public async Task AnOutputWithoutAKeyIsNotRepeated()
@@ -83,7 +114,7 @@ public class ZanoWalletOutputsTests
     [InlineData("""{ "id": 0, "jsonrpc": "2.0", "result": { "outputs": [] } }""")]
     [InlineData("""{ "result": { "more": { "outputs": [1, { }] }, "outputs": [] }, "error": null, "id": 0 }""")]
     public async Task AWalletWithoutOutputsIsAnAnswer(string answer)
-        => Assert.Equal((0, 0L), await ReadAsync(answer) is { } outputs ? (outputs.Count, outputs.Removed) : (-1, -1));
+        => Assert.Equal((0, 0L), await ReadAsync(answer) is { } outputs ? (outputs.Count, outputs.RemovedUnseen) : (-1, -1));
 
     [Fact]
     public async Task AnErrorOfTheWalletIsPassedOn()

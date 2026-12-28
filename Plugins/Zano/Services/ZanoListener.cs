@@ -37,6 +37,7 @@ namespace BTCPayServer.Plugins.Zano.Services
         private readonly PaymentMethodHandlerDictionary _handlers;
         private readonly PaymentService _paymentService;
         private readonly NotificationSender _notificationSender;
+        private readonly ISettingsRepository _settingsRepository;
         private readonly ZanoChainEvidence _chainEvidence = new();
 
         // Keep the wallet scan boundary explicit for any future callers. The current
@@ -58,7 +59,8 @@ namespace BTCPayServer.Plugins.Zano.Services
             ILogger<ZanoListener> logger,
             PaymentMethodHandlerDictionary handlers,
             PaymentService paymentService,
-            NotificationSender notificationSender) : base(eventAggregator, logger)
+            NotificationSender notificationSender,
+            ISettingsRepository settingsRepository = null) : base(eventAggregator, logger)
         {
             _invoiceRepository = invoiceRepository;
             _eventAggregator = eventAggregator;
@@ -69,6 +71,7 @@ namespace BTCPayServer.Plugins.Zano.Services
             _handlers = handlers;
             _paymentService = paymentService;
             _notificationSender = notificationSender;
+            _settingsRepository = settingsRepository;
 
             var groups = zanoConfiguration.GroupByWallet();
             var byCrypto = new Dictionary<string, ZanoWalletGroup>(StringComparer.OrdinalIgnoreCase);
@@ -259,6 +262,9 @@ namespace BTCPayServer.Plugins.Zano.Services
                     walletGroup, available, walletClientCryptoCode, perCrypto, history, newOnly, unmatched, cancellationToken);
                 if (perCrypto.Count == 0)
                 {
+                    // The wallet removes spent outputs also while the shop has no customers.
+                    using var routineBudget = StartBudget(WalletCheckBudget, cancellationToken);
+                    await StartWalletCheckAsync(walletGroup.WalletKey, walletClientCryptoCode, perCrypto, [], history, null, routineBudget.Token, cancellationToken);
                     return;
                 }
 
@@ -1054,7 +1060,8 @@ namespace BTCPayServer.Plugins.Zano.Services
                         continue;
                     }
                     // One that the wallet does not count is not looked up any more, and the store
-                    // knows about it. It neither is lost nor could be.
+                    // knows about it. It neither is lost nor could be, and it has a limit of its
+                    // own (see TellAboutRefusedPayments).
                     var unmatched = payment.Status == PaymentStatus.Settled && details.NotCounted is null && !IsHoldPastWindow(payment, details, now)
                                     && !(matchedByCrypto.TryGetValue(ctx.CryptoCode, out var matched)
                                          && matched.Contains(DropDetectionKey(details.TransactionId, details.PaymentId, details.AssetId)));
@@ -1062,7 +1069,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                     {
                         missing.Add((ctx, invoice, payment, details));
                     }
-                    else if (WentMissingRecently(details, now))
+                    else if (details.NotCounted is null && WentMissingRecently(details, now))
                     {
                         lostEarlier++;
                     }
@@ -1564,7 +1571,7 @@ namespace BTCPayServer.Plugins.Zano.Services
         //  - counting toward the loss limit, or the next hold alert waits because of it, or
         //  - an in-flight sub-threshold miss sequence (never abandoned at the boundary), or
         //  - settled without having been in a block, for up to a week, or
-        //  - not settled because the wallet does not count it, or
+        //  - the store was told that the wallet does not count it, or
         //  - Unaccounted and inside the recovery window.
         // A hold is not a sequence in flight: it ends with the settlement window, once the
         // server admins were told about it.
@@ -1587,11 +1594,10 @@ namespace BTCPayServer.Plugins.Zano.Services
             {
                 return true;
             }
-            // Accepted without confirmations and in no block yet, or lost for the wallet: it can
-            // still say that it counts the payment.
-            if (status == PaymentStatus.Settled
-                    ? details.BlockHeight == 0 && details.HeldAt is null && now - created <= UnaccountedRecoveryWindow
-                    : details.NotCounted != null)
+            // The wallet can still say that it counts the payment, or it was accepted without
+            // confirmations and is in no block yet.
+            if (details.NotCounted != null
+                || (status == PaymentStatus.Settled && details.BlockHeight == 0 && details.HeldAt is null && now - created <= UnaccountedRecoveryWindow))
             {
                 return true;
             }

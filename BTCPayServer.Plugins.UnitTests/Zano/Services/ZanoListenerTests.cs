@@ -609,8 +609,12 @@ namespace BTCPayServer.Plugins.UnitTests.Zano.Services
 
             // The wallet can still say that it counts the payment, however late.
             var refused = new ZanoPaymentData { BlockHeight = 100, NotCounted = new ZanoNotCounted { At = now.AddDays(-60).ToUnixTimeSeconds() }, UnaccountedAt = now.AddDays(-60).ToUnixTimeSeconds() };
-            ZanoListener.RefreshReconciliationActive(refused, PaymentStatus.Unaccounted, now.AddDays(-60), now);
-            Assert.True(refused.ReconciliationActive);
+            foreach (var status in new[] { PaymentStatus.Unaccounted, PaymentStatus.Processing, PaymentStatus.Settled })
+            {
+                ZanoListener.RefreshReconciliationActive(refused, status, now.AddDays(-60), now);
+                Assert.True(refused.ReconciliationActive);
+            }
+            refused.NotCounted = null;
             ZanoListener.RefreshReconciliationActive(refused, PaymentStatus.Settled, now.AddDays(-60), now);
             Assert.False(refused.ReconciliationActive);
         }

@@ -44,6 +44,7 @@ namespace BTCPayServer.Plugins.Zano.RPC
             "get_blocks_details",
             // Targeted wallet lookup by payment id — same point-query profile.
             "get_bulk_payments",
+            "search_for_transactions2",
             // Can be long, but the wallet answers nothing else meanwhile.
             "get_outputs"
         };

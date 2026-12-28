@@ -119,21 +119,24 @@ public class ZanoWalletLedgerTests
         Assert.Empty(ledger.NotShown);
     }
 
-    // What was spent long ago is missing in the list, and the numbers have a gap then.
-    [Fact]
-    public async Task AListWithAGapNeedNotShowThePayment()
+    // An output is missing in the list a week after it was spent, not earlier. A gap in the
+    // numbers says nothing about this payment.
+    [Theory]
+    [InlineData(ZanoWalletLedger.KeepsSpentOutputs, ZanoWalletAnswer.Open)]
+    [InlineData(ZanoWalletLedger.KeepsSpentOutputs + 1, ZanoWalletAnswer.Counted)]
+    public async Task OnlyAnOldPaymentMayBeMissingInTheList(int depth, object expected)
     {
-        var ledger = new ZanoWalletLedger(new GetWalletInfoResponse { CurrentHeight = AnchorHeight, IsWatchOnly = true }, [Pid(1)], [Listed(One)], []);
+        var ledger = new ZanoWalletLedger(new GetWalletInfoResponse { CurrentHeight = AnchorHeight + depth, IsWatchOnly = true }, [Pid(1)], [Listed(One)], []);
         ledger.Outputs = await OutputsAsync(ledger, 0, 0, firstId: 1);
-        Assert.Equal(ZanoWalletAnswer.Counted, Ask(ledger).Item1);
+        Assert.Equal(expected, Ask(ledger).Item1);
     }
 
     private static async Task<ZanoWalletOutputs> OutputsAsync(ZanoWalletLedger ledger, decimal zano, decimal other, int firstId = 0)
     {
-        var outputs = new[] { (Zano, zano), (OtherAsset, other) }.Select((o, i) => new { out_id = firstId + i, amount = o.Item2, asset_id = o.Item1, pub_key = (i + 1).ToString("x64"), tx_id = Tx(1) });
+        var outputs = new[] { (Zano, zano), (OtherAsset, other) }.Select((o, i) => new { out_id = firstId + i, amount = o.Item2, asset_id = o.Item1, pub_key = (i + 1).ToString("x64"), tx_id = Tx(1), tx_out_index = i });
         using var reader = new JsonTextReader(new StringReader(JsonConvert.SerializeObject(new { outputs })));
         await reader.ReadAsync(TestContext.Current.CancellationToken);
-        return await ZanoWalletOutputs.ParseAsync(reader, ledger.Transactions, TestContext.Current.CancellationToken);
+        return await ZanoWalletOutputs.ParseAsync(reader, ledger.Transactions, new Dictionary<string, string>(), TestContext.Current.CancellationToken);
     }
 
     // Two wallets that were made for this test, one of them auditable, with an integrated

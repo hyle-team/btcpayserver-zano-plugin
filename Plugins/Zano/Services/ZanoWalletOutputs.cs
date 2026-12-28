@@ -19,21 +19,40 @@ namespace BTCPayServer.Plugins.Zano.Services
     //
     // The list has no pages and about 650 bytes per output. It is read as a stream, and only
     // the keys are kept.
+    //
+    // The wallet removes an output from the list a week after it was spent. Its key is used up,
+    // and another output with it is worthless. So the plugin remembers the keys of spent outputs
+    // while the list still has them.
     internal sealed class ZanoWalletOutputs
     {
         private readonly IReadOnlySet<string> _transactions;
+        private readonly IReadOnlyDictionary<string, string> _spent;
+        private int _spentInTheList;
         private readonly Dictionary<string, decimal> _amounts = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, decimal> _repeated = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<(UInt128, UInt128)> _keys = [];
         private long _lastId = -1;
 
-        private ZanoWalletOutputs(IReadOnlySet<string> transactions) => _transactions = transactions;
+        private ZanoWalletOutputs(IReadOnlySet<string> transactions, IReadOnlyDictionary<string, string> spent)
+        {
+            _transactions = transactions;
+            _spent = spent;
+        }
 
         public int Count { get; private set; }
 
-        // The wallet removes outputs a week after it saw them spent. Another output with the key
-        // of a removed one is not noticed.
+        // The spent outputs that were not remembered yet: the end of the key, and the output as the
+        // end of its transaction and its place there. The ends are enough, because nobody can
+        // find another key or transaction with the same last 16 digits.
+        public Dictionary<string, string> NewlySpent { get; } = [];
+
+        // At least so many outputs are missing. It can be more: when the last ones of the list are
+        // removed, the wallet gives their numbers to the next ones.
         public long Removed => _lastId + 1 - Count;
+
+        // At least so many of them were removed before the plugin saw them spent. Another output
+        // with one of these keys is not noticed.
+        public long RemovedUnseen => Math.Max(0, Removed - (_spent.Count - _spentInTheList));
 
         // How much of an asset this transaction brought. Only for the transactions that were
         // named when the list was read.
@@ -44,13 +63,16 @@ namespace BTCPayServer.Plugins.Zano.Services
         public decimal RepeatedAmount(string transactionId, string assetId)
             => _repeated.GetValueOrDefault($"{transactionId}#{assetId}");
 
-        public static Task<ZanoWalletOutputs> ReadAsync(JsonRpcClient walletRpcClient, IReadOnlySet<string> transactions, CancellationToken cancellationToken)
+        // spent: what NewlySpent returned before.
+        public static Task<ZanoWalletOutputs> ReadAsync(
+            JsonRpcClient walletRpcClient, IReadOnlySet<string> transactions, IReadOnlyDictionary<string, string> spent, CancellationToken cancellationToken)
             => walletRpcClient.ReadCommandAsync("get_outputs", JsonRpcClient.NoRequestModel.Instance,
-                (reader, token) => ParseAsync(reader, transactions, token), cancellationToken);
+                (reader, token) => ParseAsync(reader, transactions, spent, token), cancellationToken);
 
-        internal static async Task<ZanoWalletOutputs> ParseAsync(JsonReader reader, IReadOnlySet<string> transactions, CancellationToken cancellationToken)
+        internal static async Task<ZanoWalletOutputs> ParseAsync(
+            JsonReader reader, IReadOnlySet<string> transactions, IReadOnlyDictionary<string, string> spent, CancellationToken cancellationToken)
         {
-            var outputs = new ZanoWalletOutputs(transactions);
+            var outputs = new ZanoWalletOutputs(transactions, spent);
             Expect(reader, JsonToken.StartObject);
             while (await NextPropertyAsync(reader, cancellationToken) is { } name)
             {
@@ -73,7 +95,7 @@ namespace BTCPayServer.Plugins.Zano.Services
 
         private async Task AddAsync(JsonReader reader, CancellationToken cancellationToken)
         {
-            decimal? id = null, amount = null;
+            decimal? id = null, amount = null, index = null, spentHeight = null;
             string key = null, transactionId = null, assetId = null;
             while (await NextPropertyAsync(reader, cancellationToken) is { } name)
             {
@@ -94,13 +116,19 @@ namespace BTCPayServer.Plugins.Zano.Services
                     case "asset_id":
                         assetId = await reader.ReadAsStringAsync(cancellationToken);
                         break;
+                    case "tx_out_index":
+                        index = await reader.ReadAsDecimalAsync(cancellationToken);
+                        break;
+                    case "spent_height":
+                        spentHeight = await reader.ReadAsDecimalAsync(cancellationToken);
+                        break;
                     default:
                         await reader.SkipAsync(cancellationToken);
                         break;
                 }
             }
             // Which of two came first is only known while the order is.
-            if (id is null || amount is null || transactionId is null || assetId is null || id <= _lastId)
+            if (id is null || amount is null || transactionId?.Length != 64 || assetId is null || id <= _lastId)
             {
                 throw new JsonException("Unexpected entry in the wallet's list of outputs.");
             }
@@ -112,7 +140,22 @@ namespace BTCPayServer.Plugins.Zano.Services
                 _amounts[entry] = _amounts.GetValueOrDefault(entry) + amount.Value;
             }
             var parsed = ParseKey(key);
-            if (parsed != default && !_keys.Add(parsed))
+            if (parsed == default)
+            {
+                return;
+            }
+            var (end, output) = (key[^16..].ToLowerInvariant(), FormattableString.Invariant($"{transactionId[^16..].ToLowerInvariant()}:{index}"));
+            var isRepeated = !_keys.Add(parsed);
+            if (_spent.TryGetValue(end, out var spent))
+            {
+                _spentInTheList += spent == output ? 1 : 0;
+                isRepeated |= spent != output;
+            }
+            else if (spentHeight > 0)
+            {
+                NewlySpent[end] = output;
+            }
+            if (isRepeated)
             {
                 _repeated[entry] = _repeated.GetValueOrDefault(entry) + amount.Value;
             }

@@ -7,6 +7,10 @@ using System.Threading.Tasks;
 using BTCPayServer.Plugins.Zano.RPC;
 using BTCPayServer.Plugins.Zano.RPC.Models;
 
+using Microsoft.Extensions.Logging;
+
+using Reason = BTCPayServer.Plugins.Zano.Services.ZanoPaymentReconciliationNotification.Reason;
+
 namespace BTCPayServer.Plugins.Zano.Services
 {
     internal enum ZanoWalletAnswer
@@ -33,9 +37,13 @@ namespace BTCPayServer.Plugins.Zano.Services
     internal sealed class ZanoWalletLedger
     {
         internal const int MaxPaymentIdsPerCall = 500;
+        internal const int MaxOlderRowsPerPoll = 20;
 
         // A block with this many blocks on top of it is not replaced any more.
         internal const int SafeDepth = 10;
+
+        // The wallet keeps an output in its list for this many blocks after it was spent, a week.
+        internal const int KeepsSpentOutputs = 7 * 24 * 60;
 
         private readonly HashSet<string> _asked;
         private readonly ILookup<string, Payment> _payments;
@@ -87,13 +95,17 @@ namespace BTCPayServer.Plugins.Zano.Services
                 "get_wallet_info", JsonRpcClient.NoRequestModel.Instance, cancellationToken);
             var asked = paymentIds.Where(IsPaymentId).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var payments = new List<Payment>();
+            if (wallet is null)
+            {
+                throw new InvalidOperationException("The wallet gave no result.");
+            }
             foreach (var ids in asked.Chunk(MaxPaymentIdsPerCall))
             {
                 var response = await walletRpcClient.SendCommandAsync<GetBulkPaymentsRequest, GetBulkPaymentsResponse>(
                     "get_bulk_payments",
                     new GetBulkPaymentsRequest { PaymentIds = [.. ids], AllowLockedTransactions = true },
                     cancellationToken);
-                if (wallet is null || response is null)
+                if (response is null)
                 {
                     throw new InvalidOperationException("The wallet gave no result.");
                 }
@@ -101,6 +113,42 @@ namespace BTCPayServer.Plugins.Zano.Services
                 payments.AddRange(response.Payments ?? []);
             }
             return new ZanoWalletLedger(wallet, asked, payments, rows);
+        }
+
+        // How much of an asset came in is in the wallet's answer, or in the payment's row. It is
+        // in the row when the wallet is older than 2.2.2.513, or counts only the ZANO of the
+        // payment. A row that is older than the history that was read is asked for by itself.
+        // If that fails, this payment stays open, and the others do not wait for it.
+        public async Task ReadOlderRowsAsync(
+            JsonRpcClient walletRpcClient, IEnumerable<ZanoOpenPayment> payments, ILogger logger, CancellationToken budget, CancellationToken cancellationToken)
+        {
+            var missing = payments.Where(p => !IsNative(p.AssetId)).OrderBy(p => p.Told)
+                .SelectMany(p => _payments[Key(p.TransactionId, p.PaymentId)])
+                .Where(p => p.PaymentSubtransfers is not { Count: > 0 } && RowOf(p) is null)
+                .Select(p => (p.TxHash, p.BlockHeight)).Distinct().Take(MaxOlderRowsPerPoll).ToList();
+            var (failures, error) = (0, "");
+            foreach (var (transactionId, height) in missing)
+            {
+                try
+                {
+                    var found = await walletRpcClient.SendCommandAsync<SearchForTransactionsRequest, SearchForTransactionsResponse>(
+                        "search_for_transactions2",
+                        new SearchForTransactionsRequest { TransactionId = transactionId, MinHeight = height, MaxHeight = height },
+                        budget);
+                    foreach (var row in (found?.In ?? []).Concat(found?.Out ?? []))
+                    {
+                        _mined[row.TxHash] = row;
+                    }
+                }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                {
+                    (failures, error) = (failures + 1, ex.GetType().Name);
+                }
+            }
+            if (failures > 0)
+            {
+                logger.LogWarning("Zano: the wallet did not say how much of an asset {Count} payments brought ({ErrorType}). It is asked again on the next poll", failures, error);
+            }
         }
 
         // blockHeight is where the daemon has the transaction, amount what BTCPay recorded, in
@@ -136,12 +184,21 @@ namespace BTCPayServer.Plugins.Zano.Services
             => _payments[Key(transactionId, paymentId)].Select(p => (long?)p.BlockHeight).Max();
 
         // Whether the wallet counts a payment now, in whatever block, that it did not count
-        // before. A watch-only wallet has to show its outputs for that. sameKey: an earlier output
-        // had the key of this one. If that is gone from a list with gaps, the wallet has removed
-        // it because it is spent, and this one can never be.
-        public bool CountsNow(string transactionId, string paymentId, string assetId, decimal amount, bool sameKey = false)
-            => (!WatchOnly || (Outputs != null && !(sameKey && Outputs.Removed > 0))) && ListedAt(transactionId, paymentId) is { } height
-               && Ask(transactionId, paymentId, assetId, amount, height).Answer == ZanoWalletAnswer.Counted;
+        // before. reason is what was said about it then.
+        public bool CountsNow(string transactionId, string paymentId, string assetId, decimal amount, Reason? reason = null)
+            => ListedAt(transactionId, paymentId) is { } height
+               && Ask(transactionId, paymentId, assetId, amount, height).Answer == ZanoWalletAnswer.Counted
+               && (!WatchOnly || reason switch
+               {
+                   // This wallet was not asked before, so the payment is like any other one.
+                   Reason.OtherWallet => true,
+                   // The earlier output with this key can be gone from a list with gaps because
+                   // it was spent, and then this one never can be. Nobody sends two outputs with
+                   // one key by accident, so it does no harm if the gap has another reason.
+                   Reason.SameKey => Outputs is { Removed: 0 },
+                   // A wallet that can spend may have left it out because of its key.
+                   _ => Outputs != null
+               });
 
         // Whether an address certainly belongs to another wallet than this one.
         //
@@ -162,11 +219,12 @@ namespace BTCPayServer.Plugins.Zano.Services
         public IEnumerable<string> NotShown => _payments.SelectMany(g => g).Where(p => !IsShown(p)).Select(p => p.TxHash).Distinct();
 
         // For a watch-only wallet the outputs decide too. They say something about a payment only
-        // if they show it with the same amounts. What was spent long ago may be missing there.
+        // if they show it with the same amounts. An old one may be missing because it was spent,
+        // and what could be spent was good.
         private bool IsShown(Payment payment)
             => !WatchOnly || WithoutOutputs
                || (Outputs != null
-                   && (Outputs.Removed > 0
+                   && (Height - payment.BlockHeight > KeepsSpentOutputs
                        || (Outputs.AmountOf(payment.TxHash, ZanoAssets.NativeAssetId) >= payment.Amount
                            && (payment.PaymentSubtransfers ?? []).All(s => Outputs.AmountOf(payment.TxHash, s.AssetId) >= s.Amount))));
 
@@ -176,7 +234,7 @@ namespace BTCPayServer.Plugins.Zano.Services
 
         private decimal? AmountOf(Payment payment, string assetId)
         {
-            if (string.Equals(assetId, ZanoAssets.NativeAssetId, StringComparison.OrdinalIgnoreCase))
+            if (IsNative(assetId))
             {
                 return payment.Amount;
             }
@@ -184,9 +242,8 @@ namespace BTCPayServer.Plugins.Zano.Services
             {
                 return subtransfers.Where(s => IsAsset(s.AssetId)).Sum(s => s.Amount);
             }
-            // A wallet before 2.2.2.513 does not say how much of an asset came in. The row in
-            // its history does, once it is in the same block.
-            return _mined.TryGetValue(payment.TxHash, out var row) && row.Height == payment.BlockHeight
+            // See ReadOlderRowsAsync.
+            return RowOf(payment) is { } row
                 ? (row.SubtransfersByPid ?? [])
                     .Where(g => string.Equals(g.PaymentId, payment.PaymentId, StringComparison.OrdinalIgnoreCase))
                     .SelectMany(g => g.Subtransfers ?? [])
@@ -196,6 +253,12 @@ namespace BTCPayServer.Plugins.Zano.Services
 
             bool IsAsset(string other) => string.Equals(other, assetId, StringComparison.OrdinalIgnoreCase);
         }
+
+        // The payment's row in the history, once it is in the same block.
+        private ZanoTransfer RowOf(Payment payment)
+            => _mined.TryGetValue(payment.TxHash, out var row) && row.Height == payment.BlockHeight ? row : null;
+
+        private static bool IsNative(string assetId) => string.Equals(assetId, ZanoAssets.NativeAssetId, StringComparison.OrdinalIgnoreCase);
 
         private static string Key(string transactionId, string paymentId) => $"{transactionId}#{paymentId}";
     }

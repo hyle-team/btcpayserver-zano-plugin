@@ -17,7 +17,8 @@ namespace BTCPayServer.Plugins.Zano.Services
     // A payment that the wallet still has to confirm. Confirmations is how many it has when the
     // outputs of a watch-only wallet decide about it. Told: the shop already heard that the
     // wallet does not count it.
-    internal readonly record struct ZanoOpenPayment(string InvoiceId, string TransactionId, string PaymentId, long Confirmations, bool Told = false);
+    internal readonly record struct ZanoOpenPayment(
+        string InvoiceId, string TransactionId, string PaymentId, string AssetId, long Confirmations, bool Told = false);
 
     // A recorded payment that the wallet does not count, or only Counted (atomic units) of it.
     // BlockHeight: where the daemon has it. SameKey: because an earlier output has the same key.
@@ -50,6 +51,12 @@ namespace BTCPayServer.Plugins.Zano.Services
 
         // Until then the outputs are not asked for, because they could not be read.
         public DateTimeOffset NoOutputsUntil { get; set; }
+
+        // When the wallet is asked again although no payment needs it.
+        public DateTimeOffset NextRoutineRead { get; set; }
+
+        // What ZanoWalletOutputs found spent. The only thing here that a restart must not forget.
+        public Dictionary<string, string> SpentOutputs { get; set; }
     }
 
     // Asks the shop's wallet, once per poll, about every payment that it still has to confirm.
@@ -71,6 +78,9 @@ namespace BTCPayServer.Plugins.Zano.Services
         // A payment the shop was told about does not need the long list on every poll.
         internal static readonly TimeSpan ToldPaymentsInterval = TimeSpan.FromMinutes(10);
 
+        // Often enough to see every spent output of a watch-only wallet before it is removed.
+        internal static readonly TimeSpan RoutineInterval = TimeSpan.FromDays(1);
+
         private const int MethodNotFoundRpcErrorCode = -32601;
 
         private readonly ZanoWalletMemory _memory;
@@ -83,7 +93,7 @@ namespace BTCPayServer.Plugins.Zano.Services
             MayRefuse = mayRefuse;
         }
 
-        // Null when nothing had to be asked, or the wallet did not answer.
+        // Null when nothing was asked, or the wallet did not answer.
         public ZanoWalletLedger Ledger { get; }
         public List<ZanoRefusedPayment> Refused { get; } = [];
 
@@ -106,18 +116,31 @@ namespace BTCPayServer.Plugins.Zano.Services
                     payment.TransactionId, payment.InvoiceId);
             }
             var paymentIds = payments.Select(p => p.PaymentId).Where(ZanoWalletLedger.IsPaymentId).ToList();
-            if (paymentIds.Count == 0)
+            var isRoutine = now >= memory.NextRoutineRead;
+            if (paymentIds.Count == 0 && !isRoutine)
             {
                 return new ZanoWalletCheck(null, memory, false);
+            }
+            if (isRoutine)
+            {
+                // Tried again then, if the wallet does not answer now.
+                memory.NextRoutineRead = now + OutputsRetryInterval;
             }
             try
             {
                 var ledger = await ZanoWalletLedger.ReadAsync(walletRpcClient, paymentIds, rows, budget);
-                if (payments.Any(p => ledger.NeedsOutputs(p.TransactionId, p.PaymentId, p.Confirmations)
-                                      && (!p.Told || now - memory.OutputsReadAt >= ToldPaymentsInterval)))
+                if (!ledger.WatchOnly)
+                {
+                    memory.NextRoutineRead = now + RoutineInterval;
+                }
+                else if (isRoutine
+                         || payments.Any(p => ledger.NeedsOutputs(p.TransactionId, p.PaymentId, p.Confirmations)
+                                              && (!p.Told || now - memory.OutputsReadAt >= ToldPaymentsInterval)))
                 {
                     await ReadOutputsAsync(walletRpcClient, ledger, memory, now, logger, budget, cancellationToken);
                 }
+                // The last question, because all other payments have their answer without it.
+                await ledger.ReadOlderRowsAsync(walletRpcClient, payments, logger, budget, cancellationToken);
                 return new ZanoWalletCheck(ledger, memory, mayRefuse);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -174,15 +197,16 @@ namespace BTCPayServer.Plugins.Zano.Services
             }
             try
             {
-                ledger.Outputs = await ZanoWalletOutputs.ReadAsync(walletRpcClient, ledger.Transactions, budget);
+                ledger.Outputs = await ZanoWalletOutputs.ReadAsync(walletRpcClient, ledger.Transactions, memory.SpentOutputs, budget);
                 memory.OutputsReadAt = now;
+                memory.NextRoutineRead = now + RoutineInterval;
                 memory.OutputsFailures = 0;
                 memory.NoOutputsUntil = default;
-                if (ledger.Outputs.Removed > 0 && memory.IsFirst("removed"))
+                if (ledger.Outputs.RemovedUnseen > 0 && memory.IsFirst("removed"))
                 {
                     logger.LogWarning(
-                        "Zano: the watch-only wallet has removed {Count} spent outputs from its list. A payment that has the same key as one of them cannot be recognized. Look at large payments in the wallet that can spend. Started with --concise-mode 0, the watch-only wallet keeps its outputs from then on",
-                        ledger.Outputs.Removed);
+                        "Zano: the watch-only wallet has removed spent outputs from its list before the plugin read it, at least {Count}. A payment that has the same key as one of them cannot be recognized. Look at large payments in the wallet that can spend",
+                        ledger.Outputs.RemovedUnseen);
                 }
                 foreach (var transactionId in ledger.NotShown.Where(tx => memory.IsFirst($"not shown {tx}")))
                 {
