@@ -14,5 +14,7 @@ namespace BTCPayServer.Plugins.Zano.ViewModels
         public DateTimeOffset ReceivedTime { get; set; }
         public string TransactionLink { get; set; }
         public string Currency { get; set; }
+        // The payment was recorded and does not count toward the invoice any more.
+        public bool NoLongerCounted { get; set; }
     }
 }
