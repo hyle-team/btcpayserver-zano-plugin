@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq;
 
 using BTCPayServer.Abstractions.Contracts;
+using BTCPayServer.Abstractions.Extensions;
 using BTCPayServer.Abstractions.Models;
 using BTCPayServer.Configuration;
 using BTCPayServer.Hosting;
@@ -97,6 +98,8 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
                 ConfigureZanoConfiguration(provider));
         services.AddSingleton<ZanoRpcProvider>();
         services.AddSingleton<ZanoStoreWalletAccess>();
+        services.AddStartupTask<ZanoStoreApprovalUpgrade>();
+        services.AddSingleton<INotificationHandler, ZanoStoreApprovalNotification.Handler>();
         services.AddHostedService<ZanoSummaryUpdaterHostedService>();
         services.AddHostedService<ZanoListener>();
         services.AddHostedService<ZanoLoadUpService>();
