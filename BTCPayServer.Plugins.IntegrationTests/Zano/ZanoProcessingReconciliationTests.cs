@@ -69,6 +69,44 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
         Assert.Equal(InvoiceStatus.Settled, after.Status);
     }
 
+    // The table on the page of the invoice shows confirmations as for a good payment. So the
+    // page says above it what the store and the log of the invoice are told.
+    [Fact]
+    public async Task ThePageOfTheInvoiceNamesAPaymentThatTheWalletDoesNotCount()
+    {
+        await using var s = CreatePlaywrightTester(newDb: true);
+        var state = await PrepareAsync(s);
+        using var fixture = new ProbeFixture(state.Rpc, state.Height, Confirmed(state.Height));
+        var token = TestContext.Current.CancellationToken;
+        var repository = s.Server.PayTester.InvoiceRepository;
+        var notices = s.Page.Locator(".zano-not-counted");
+        await s.GoToUrl($"/invoices/{state.Invoice.Id}");
+        Assert.Equal(0, await notices.CountAsync());
+
+        for (var poll = 0; poll < ZanoWalletCheck.PollsToBeSure; poll++)
+        {
+            await state.Listener.UpdateAllPaymentStatesForWalletGroupAsync(Group(s), token);
+        }
+
+        var details = state.Handler.ParsePaymentDetails(Assert.Single((await repository.GetInvoice(state.Invoice.Id)).GetPayments(false)).Details);
+        var tx = $"(tx {details.TransactionId[..8]}…{details.TransactionId[^4..]})";
+        await s.Page.ReloadAsync();
+        Assert.StartsWith($"The connected wallet does not count the Zano payment of 1 ZANO {tx}, although it is in a block. Do not hand over goods for it", await notices.InnerTextAsync());
+        var notice = await notices.BoundingBoxAsync();
+        var table = await s.Page.Locator("section:has(> .zano-not-counted) table").BoundingBoxAsync();
+        Assert.True(notice!.Y + notice.Height <= table!.Y);
+        var told = $"The connected wallet does not count the Zano payment of 1 ZANO on invoice {state.Invoice.Id} {tx}, although it is in a block. The invoice is ";
+        Assert.Contains(await repository.GetInvoiceLogs(state.Invoice.Id), log => log.Severity == InvoiceEventData.EventSeverity.Warning && log.Message.StartsWith(told, StringComparison.Ordinal));
+        await s.GoToUrl("/notifications");
+        Assert.Contains(told, await s.Page.Locator("body").InnerTextAsync(), StringComparison.Ordinal);
+
+        fixture.Wallet.OutsideHistory = [Receipt(details.TransactionId, details.PaymentId, state.Height - 10, details.AssetId, 1_000_000_000_000m)];
+        await state.Listener.UpdateAllPaymentStatesForWalletGroupAsync(Group(s), token);
+        await s.GoToUrl($"/invoices/{state.Invoice.Id}");
+        Assert.Equal(0, await notices.CountAsync());
+        Assert.Equal(PaymentStatus.Settled, Assert.Single((await repository.GetInvoice(state.Invoice.Id)).GetPayments(false)).Status);
+    }
+
     [Theory]
     [InlineData("{\"error\":{\"code\":-14,\"message\":\"tx is not found\"}}")]
     [InlineData("{\"result\":null}")]

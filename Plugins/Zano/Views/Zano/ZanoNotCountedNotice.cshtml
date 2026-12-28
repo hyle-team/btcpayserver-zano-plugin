@@ -1,0 +1,15 @@
+@using BTCPayServer.Plugins.Zano.Payments
+@using BTCPayServer.Plugins.Zano.Services
+@using BTCPayServer.Services.Invoices
+@model BTCPayServer.Models.InvoicingModels.InvoiceDetailsModel
+@inject PaymentMethodHandlerDictionary handlers
+
+@* The table shows the confirmations on the chain. That is not enough for a payment that the shop's wallet does not count. *@
+@foreach (var payment in Model.Payments)
+{
+    if (handlers.TryGetValue(payment.PaymentMethodId, out var h) && h is ZanoPaymentMethodHandler handler
+        && handler.ParsePaymentDetails(payment.Details) is { NotCounted: not null } details)
+    {
+        <div class="alert alert-danger zano-not-counted" role="alert">@ZanoPaymentReconciliationNotification.Handler.NoticeOf(payment, details)</div>
+    }
+}

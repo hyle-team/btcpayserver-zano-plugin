@@ -88,6 +88,11 @@ namespace BTCPayServer.Plugins.Zano.Services
                     _ => $"Zano reconciliation event on invoice {n.InvoiceId}."
                 };
 
+            // The same for the page of the invoice, as long as the wallet does not count the payment.
+            internal static string NoticeOf(PaymentEntity payment, ZanoPaymentData details)
+                => NotCountedText($"of {ZanoListener.FormatAmount(payment.Value, payment.Currency)} (tx {Short(details.TransactionId)})",
+                    details.NotCounted.Counted is { } counted ? ZanoListener.FormatAmount(counted, payment.Currency) : null, ReasonOf(details.NotCounted), "");
+
             private static string NotCountedText(string payment, string counted, Reason? reason, string status)
                 => reason switch
                 {

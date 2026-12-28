@@ -69,6 +69,7 @@ public class ZanoWalletConfirmationTests
             Assert.Equal((Kind.NotCounted, null, "1 ZANO", wallet == Wallet.CountsLess ? "0.001 ZANO" : null, before.ToString()),
                 (alert.EventKind, alert.NotCountedReason, alert.Amount, alert.Counted, alert.RestoredStatus));
             Assert.Equal((invoice.Id, Text(alert)), Assert.Single(listener.InvoiceLog));
+            AssertThePageSaysTheSame(alert, invoice);
         }
         else if (wallet == Wallet.DoesNotAnswer)
         {
@@ -144,6 +145,11 @@ public class ZanoWalletConfirmationTests
 
     private static ZanoPaymentReconciliationNotification Alert((object, object Notification) sent) => Assert.IsType<ZanoPaymentReconciliationNotification>(sent.Notification);
     private static string Text(ZanoPaymentReconciliationNotification alert) => ZanoPaymentReconciliationNotification.Handler.TextOf(alert);
+
+    // Without the invoice, which is the page itself.
+    private static void AssertThePageSaysTheSame(ZanoPaymentReconciliationNotification alert, InvoiceEntity invoice)
+        => Assert.Equal(Text(alert).Replace($" on invoice {invoice.Id}", "").Replace($" The invoice is {alert.InvoiceStatus}, the payment {alert.RestoredStatus}.", ""),
+            ZanoPaymentReconciliationNotification.Handler.NoticeOf(invoice.Payment(), Details(invoice)));
 
     private static PassListener Restart(PassListener old) => new(old.Endpoints, old.Scanned) { ClockOffset = old.ClockOffset, FailSends = old.FailSends };
 
@@ -298,6 +304,7 @@ public class ZanoWalletConfirmationTests
         {
             var alert = Alert(Assert.Single(listener.Sent));
             Assert.Contains(message, Text(alert));
+            AssertThePageSaysTheSame(alert, invoice);
         }
     }
 
@@ -643,6 +650,7 @@ public class ZanoWalletConfirmationTests
         var alert = Alert(Assert.Single(listener.Sent));
         Assert.Equal((Reason.SameKey, counted), (alert.NotCountedReason, alert.Counted));
         Assert.Contains("has the same key as an earlier one. Only one of the two can be spent, and a watch-only wallet shows both.", Text(alert));
+        AssertThePageSaysTheSame(alert, invoice);
 
         // It is not asked for on every poll any more, and does not settle when it cannot be asked.
         var calls = listener.Endpoints.Calls["get_outputs"];
