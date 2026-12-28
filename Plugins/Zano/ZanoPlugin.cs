@@ -16,6 +16,7 @@ using BTCPayServer.Services.Rates;
 
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 
 using NBitcoin;
@@ -51,7 +52,7 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
             Divisibility = ZanoAssets.NativeDecimals,
             DefaultRateRules = new[]
             {
-                    "ZANO_USD = zanocoinpaprika(ZANO_USD)",
+                    "ZANO_USD = zanoexplorer(ZANO_USD)",
                     "ZANO_X = ZANO_USD * USD_X"
                 },
             CryptoImagePath = "zano.svg",
@@ -61,7 +62,11 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
             IsNative = true
         };
 
-        services.AddRateProvider<ZanoCoinPaprikaRateProvider>();
+        services.TryAddSingleton(TimeProvider.System);
+        services.AddSingleton<ZanoExplorerPrice>();
+        services.AddRateProvider<ZanoExplorerRateProvider>();
+        services.AddSingleton<ZanoCoinPaprikaRateProvider>();
+        services.AddSingleton<IRateProvider>(provider => provider.GetRequiredService<ZanoCoinPaprikaRateProvider>());
         RegisterNetwork(services, nativeNetwork, blockExplorerLink);
 
         // Register ZANO + each configured CA in BTCPay's CurrencyNameTable so they appear

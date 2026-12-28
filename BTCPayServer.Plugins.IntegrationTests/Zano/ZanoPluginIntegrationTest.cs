@@ -24,13 +24,14 @@ public class ZanoPluginIntegrationTest(ITestOutputHelper helper) : ZanoIntegrati
         if (s.Server.PayTester.MockRates)
         {
             var rateProviderFactory = s.Server.PayTester.GetService<RateProviderFactory>();
-            Assert.Contains(s.Server.PayTester.GetService<IEnumerable<IRateProvider>>(),
-                provider => provider.RateSourceInfo.Id == "zanocoinpaprika");
+            var sources = s.Server.PayTester.GetService<IEnumerable<IRateProvider>>().Select(provider => provider.RateSourceInfo.Id).ToList();
+            Assert.Contains("zanoexplorer", sources);
+            Assert.Contains("zanocoinpaprika", sources);
             rateProviderFactory.Providers.Clear();
 
             var zanoRates = new MockRateProvider();
             zanoRates.ExchangeRates.Add(new PairRate(CurrencyPair.Parse("ZANO_USD"), new BidAsk(4.2m)));
-            rateProviderFactory.Providers.Add("zanocoinpaprika", zanoRates);
+            rateProviderFactory.Providers.Add("zanoexplorer", zanoRates);
 
             var kraken = new MockRateProvider();
             kraken.ExchangeRates.Add(new PairRate(CurrencyPair.Parse("BTC_USD"), new BidAsk(0.1m)));
