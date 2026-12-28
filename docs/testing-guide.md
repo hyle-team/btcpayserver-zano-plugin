@@ -47,7 +47,7 @@ Built by forking the Monero BTCPay plugin and adapting it for Zano's RPC API.
 
 1. Go to **Invoices** in the sidebar
 2. Click **Create Invoice**
-3. Set Amount: `1`, Currency: `ZANO`. For a USD-priced test, configure a working ZANO/USD rate source first.
+3. Set Amount: `1`, Currency: `ZANO`. `USD`, `EUR` and other currencies work without any setup, see "Price Sources" below.
 4. Click **Create**
 5. Click the invoice link to open the checkout page
 
@@ -103,6 +103,23 @@ Built by forking the Monero BTCPay plugin and adapting it for Zano's RPC API.
 
 **Expected**: Settings are preserved (Enabled, Custom, value 5).
 
+### Price Sources
+
+Use a disposable server for steps 3 to 5.
+
+1. Create an invoice in `USD` and one in `EUR` in a store with Zano enabled and unchanged settings under **Settings > Rates**
+2. Compare the ZANO price of both invoices with `usd` and `eur` in https://explorer.zano.org/api/price
+3. Make the explorer unreachable, for example with the line `0.0.0.0 explorer.zano.org` in the hosts file of the BTCPay container. Wait 12 minutes and create another invoice
+4. Make `api.coinpaprika.com` unreachable as well, wait 40 minutes and create another invoice
+5. Remove both lines
+
+**Expected**:
+- Both invoices offer ZANO, and the prices differ from the explorer's by a few percent at most.
+- Without the explorer, new invoices still offer ZANO, at CoinPaprika's price. A notice is at the top of every page for a server admin, and of the pages of the store for its owner. Each of them has one new notification.
+- Without both, ZANO is missing from new invoices in dollars and euros, and the notice says so. Admin and owner have a second notification.
+- After step 5 the notice is gone within a few minutes.
+- The checkout page never shows a notice, and neither do the pages of a user who may not change the settings of the store.
+
 ---
 
 ## Automated tests
@@ -135,6 +152,7 @@ See the repository README for the integration suite's node and wallet requiremen
 | Invoice shows no Zano option | Zano not enabled for this store |
 | Payment not detected | Check wallet sync, paged get_recent_txs_and_info2 results, and matching payment ID and asset |
 | Wrong amount displayed | Divisibility issue (should be 12 decimal places) |
+| Only invoices in `ZANO` have a Zano option | There is no ZANO price. Read the notice at the top of BTCPay's pages and the event list of the invoice |
 | Address doesn't start with iZ | Integrated address generation failed — check make_integrated_address RPC |
 
 ## Architecture

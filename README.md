@@ -68,6 +68,44 @@ Each extra asset appears under **Store Settings > Zano** with its own enable/dis
 - Adding, removing, or changing an extra asset requires a BTCPay Server restart (payment-method registration is performed once at startup).
 - If `BTCPAY_ZANO_EXTRA_ASSETS` is malformed, only the extras are disabled — native ZANO continues to work.
 
+## ZANO price
+
+The ZANO price of a new invoice comes from Zano's block explorer (`https://explorer.zano.org/api/price`). When it cannot be used, the plugin takes CoinPaprika's price at once. That is the case when the explorer does not answer, gives an error or no price, contradicts itself, or has not renewed its price for more than 10 minutes. There is nothing to set up, and no API key is needed.
+
+ZANO, pegged assets and assets with a fixed price can be offered on invoices in every currency for which BTCPay has a Bitcoin price, and in USDT, USDC and the other coins that BTCPay gets from Kraken in dollars.
+
+### Notices about the price
+
+When something is odd, the server admins and the owners of the stores that use this price see a notice at the top of BTCPay's pages, and each of them gets one notification. The notice goes away by itself. Customers never see it.
+
+| What the notice says | Price of new invoices | What to do |
+| --- | --- | --- |
+| The explorer has given no usable price for 10 minutes | CoinPaprika's | Nothing |
+| The price moved by more than 25% within an hour | The explorer's | Compare it with an exchange before you hand over expensive goods |
+| The explorer and CoinPaprika are more than 20% apart | The explorer's | Compare it with an exchange. If it is wrong, a server admin can switch ZANO off for the store |
+| No source has given a usable price for 5 minutes | None. Only invoices in `ZANO` still offer ZANO | It comes back by itself. If it lasts, check that the server can reach `explorer.zano.org` and `api.coinpaprika.com` |
+
+CoinPaprika limits the number of calls. The plugin asks it about once an hour to compare the two prices, and at most every 5 minutes while it is needed.
+
+### Stores with their own rate script
+
+A store with **Advanced rate rule scripting** under **Settings > Rates** keeps its script when the plugin is updated. If the script names `zanocoinpaprika`, the store stays on CoinPaprika alone and sees none of these notices. To get the explorer first and CoinPaprika as its replacement, change that line to:
+
+```
+ZANO_USD = zanoexplorer(ZANO_USD);
+```
+
+To offer ZANO on invoices in euros and other currencies, replace `ZANO_X = ZANO_USD * USD_X;` with these lines:
+
+```
+ZANO_BTC = ZANO_USD / kraken(BTC_USD);
+ZANO_USDT = ZANO_USD / kraken(USDT_USD);
+ZANO_USDC = ZANO_USD / kraken(USDC_USD);
+ZANO_X = ZANO_BTC * BTC_X;
+```
+
+A pegged or fixed-price asset needs the same lines with its own code, for fUSD with `ZANOFUSD_USD = 1;` as the first one. A script that still uses CoinGecko for ZANO needs all of the ZANO lines.
+
 ## Setup
 
 ### 1. Run Zano daemon
@@ -150,7 +188,7 @@ Dependency submission is optional. Enable the repository's dependency graph, the
 - **History window**: Each poll reads up to 2,000 recent wallet transactions. Recorded payments also receive targeted confirmation checks. After long downtime or heavy wallet activity, older payments that were never detected require manual review. Invoices already marked Invalid are not automatically recovered. Use a dedicated receiving wallet.
 - **Fee**: The sender wallet pays the network fee separately; the plugin adds no payment-method fee
 - **Divisibility**: 12 decimal places
-- **Rate source**: CoinPaprika (`ZANO_USD`). The plugin registers the provider, so USD-priced ZANO invoices work without a separate rate plugin or API key. Other fiat currencies use BTCPay's configured USD conversion rules. Stores with custom CoinGecko scripts must replace their old ZANO rules with `ZANO_USD = zanocoinpaprika(ZANO_USD)` and `ZANO_X = ZANO_USD * USD_X`.
+- **Rate source**: Zano's block explorer, replaced by CoinPaprika when needed. See [ZANO price](#zano-price)
 - **Confirmations**: Configurable (0, 1, 10, or custom)
 
 ## License
