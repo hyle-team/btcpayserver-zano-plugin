@@ -45,19 +45,19 @@ public class ZanoCheckoutQrTests(ITestOutputHelper output) : ZanoIntegrationTest
         var repository = s.Server.PayTester.InvoiceRepository;
         var prompt = (await repository.GetInvoice(invoice.Id)).GetPaymentPrompt(method)!;
         var handler = (ZanoPaymentMethodHandler)s.Server.PayTester.GetService<PaymentMethodHandlerDictionary>()[method];
-        var assetId = handler.Network.IsNative ? null : handler.ParsePaymentPromptDetails(prompt.Details).AssetId;
+        var assetId = handler.ParsePaymentPromptDetails(prompt.Details).AssetId;
         var due = prompt.Calculate().Due;
         Assert.Equal(amount, due);
         var dueText = due.ToString(CultureInfo.InvariantCulture);
-        var expected = $"zano:action=send&address={prompt.Destination}&amount={dueText}";
-        if (assetId is not null)
-            expected += $"&asset_id={assetId}";
+        var expected = $"zano:action=send&address={prompt.Destination}&amount={dueText}&asset_id={assetId}";
 
         await s.Page.GotoAsync(s.Link($"/i/{invoice.Id}"));
         var qr = s.Page.Locator(".qr-container[data-qr-value]");
         var qrValue = await qr.GetAttributeAsync("data-qr-value");
         Assert.Equal(expected, qrValue);
         Assert.Equal(qrValue, await s.Page.Locator("#PayInWallet").GetAttributeAsync("href"));
+        Assert.Equal(qrValue, await qr.GetAttributeAsync("data-clipboard"));
+        Assert.Equal(qrValue, Assert.Single(await client.GetInvoicePaymentMethods(invoice.Id, token: token)).PaymentLink);
 
         output.WriteLine("ZANO_QR_FIXTURE " + JsonConvert.SerializeObject(new { code, qr = qrValue, amount = amountText, assetId }));
 
