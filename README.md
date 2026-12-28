@@ -115,6 +115,7 @@ With a watch-only wallet, the server can receive coins but cannot send them. The
 
 3. Copy only the file `watch-only-wallet` to the server.
 4. On the server, start the wallet with RPC enabled, as above, but with `--wallet-file /path/to/watch-only-wallet` and the password of the copy.
+5. Open **Store Settings > Zano**. The page shows **Watch-only wallet** if the server runs the copy, and **Hot wallet** if it runs the wallet that can send.
 
 To send coins, use the wallet on the other computer.
 
@@ -124,7 +125,8 @@ In BTCPay Server, go to **Server Settings > Plugins** and install the Zano plugi
 
 ### 4. Enable Zano for your store
 
-Go to **Store Settings > Zano** to enable it and set your preferred confirmation threshold.
+1. Go to **Store Settings > Zano assets** and click **Approve shared wallet access**. Only a server administrator can do this.
+2. Go to **Store Settings > Zano**, tick **Enabled** and set your preferred confirmation threshold.
 
 ## Docker
 
@@ -179,6 +181,13 @@ docker run -d --name zano_wallet --restart unless-stopped \
 
 For BTCPay Server, set `BTCPAY_ZANO_DAEMON_URI=http://zanod:11211` and `BTCPAY_ZANO_WALLET_DAEMON_URI=http://zano_wallet:11212`.
 
+To look up the decimals of an asset, ask the daemon from inside this network, because it has no port on the server:
+
+```bash
+docker run --rm --network generated_default curlimages/curl -s http://zanod:11211/json_rpc \
+  -d '{"jsonrpc":"2.0","id":0,"method":"get_asset_info","params":{"asset_id":"<asset_id>"}}'
+```
+
 When Zano publishes a new version, use its number instead of `2.2.3.609`. An old daemon does not follow the network after a hard fork.
 
 > [!IMPORTANT]
@@ -224,7 +233,7 @@ Dependency submission is optional. Enable the repository's dependency graph, the
 - **Payment detection**: Polls `get_recent_txs_and_info2` every 15 seconds; targeted RPC lookups support reconciliation. Each poll has up to 20 seconds to look payments up on the daemon: new payments first, then late and unsettled ones, then those that settled in the last 48 hours. While others wait, every fourth lookup goes to a settled payment. A slow daemon therefore mainly delays the re-checks of settled payments
 - **History window**: Each poll reads up to 2,000 recent wallet transactions. Recorded payments also receive targeted confirmation checks. After long downtime or heavy wallet activity, older payments that were never detected require manual review. Use a dedicated receiving wallet.
 - **Late payments**: A transfer that belongs to no open invoice is looked up by its integrated address, as BTCPay Server does for Bitcoin. The payment is recorded whatever the invoice's status or age, also after the Monitoring Date: an Expired invoice becomes Paid late, an Invalid or Settled one keeps its status. The first polls after installing this version do the same for every transfer in the history window, so payments that older versions missed appear then, with their usual notifications and webhooks. A payment in an asset the invoice did not ask for is not recorded
-- **Confirmation by the wallet**: A payment that needs confirmations settles only when the daemon has it in a block and the connected wallet counts it there, in the right asset and with the full amount. If the wallet has read that block and does not count the payment in 5 checks in a row, the store is notified once, and the page of the invoice names the payment. One that waits stays Processing, one that had settled without confirmations becomes Unaccounted. It settles by itself as soon as the wallet counts it. For a watch-only wallet the plugin also compares the keys of its outputs (`get_outputs`), because only the wallet with the spend key can see that two of them can be spent only once. If the wallet does not return this list within 10 seconds three times in a row, payments settle without the comparison for an hour, and the server log has a warning
+- **Confirmation by the wallet**: A payment that needs confirmations settles only when the daemon has it in a block and the connected wallet counts it there, in the right asset and with the full amount. If the wallet has read that block and does not count the payment in 5 checks in a row, the store is notified once, and the page of the invoice names the payment. One that waits stays Processing, one that had settled without confirmations becomes Unaccounted. It settles by itself as soon as the wallet counts it. For a watch-only wallet the plugin also compares the keys of its outputs (`get_outputs`), because only the wallet with the spend key can see that two of them can be spent only once. The wallet removes an output from this list a week after it was spent, so the plugin reads the list at least once a day and remembers the keys. If outputs were removed before it could read them, the server log says how many. If the wallet does not return this list within 10 seconds three times in a row, payments settle without the comparison for an hour, and the server log has a warning
 - **Reconciliation summary**: Once per hour and wallet, the server log has a `Zano reconciliation summary` line with counts of passes, lookups, inconclusive lookups and payments marked Unaccounted. It is a warning when no lookup in that hour proved anything. Counts per pass are logged at Debug.
 - **Lost payments**: A settled payment is checked for 48 hours. If its transaction disappears from the daemon and the wallet, it is marked Unaccounted after 5 checks, and the store is notified. This covers late payments too. First, the wallet's other settled payments are checked again as well, which normally happens during those 5 checks
 - **Replaced blocks**: A settled payment goes back to Processing only when its block was replaced by another one, on the daemon and in the wallet, in 5 checks in a row. That takes about 75 seconds, or longer with a slow daemon. The store is notified, and the payment settles again when it has enough confirmations. If it has them again before the fifth check, in a new block, it stays settled. A daemon that is only behind changes nothing. After a restart of the server the 5 checks begin again
