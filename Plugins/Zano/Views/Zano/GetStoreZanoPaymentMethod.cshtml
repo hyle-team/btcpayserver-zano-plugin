@@ -45,8 +45,17 @@
 
             <input type="hidden" asp-for="CryptoCode"/>
 
+            @if (!Model.WalletApproved)
+            {
+                <div class="alert alert-warning" role="alert" id="ZanoApprovalMissing">
+                    <strong>Not approved.</strong>
+                    New invoices of this store offer no @Model.CryptoCode until a server admin approves the store for the shared Zano wallet.
+                    <a asp-action="StoreZanoAssets" asp-route-storeId="@Context.GetRouteValue("storeId")" class="alert-link">Approve it under Zano assets</a>
+                </div>
+            }
+
             <div class="form-group">
-                <label asp-for="Enabled"></label>
+                <label asp-for="Enabled">@(Model.WalletApproved ? "Enabled" : "Enable after approval")</label>
                 <input asp-for="Enabled" type="checkbox" class="form-check"/>
                 <span asp-validation-for="Enabled" class="text-danger"></span>
             </div>

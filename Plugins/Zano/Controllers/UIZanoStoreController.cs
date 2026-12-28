@@ -49,7 +49,7 @@ namespace BTCPayServer.Plugins.Zano.Controllers
 
         public StoreData StoreData => HttpContext.GetStoreData();
 
-        private ZanoPaymentMethodViewModel GetZanoPaymentMethodViewModel(
+        private async Task<ZanoPaymentMethodViewModel> GetZanoPaymentMethodViewModel(
             StoreData storeData, string cryptoCode,
             IPaymentFilter excludeFilters)
         {
@@ -77,6 +77,7 @@ namespace BTCPayServer.Plugins.Zano.Controllers
                 Enabled =
                     settings != null &&
                     !excludeFilters.Match(PaymentTypes.CHAIN.GetPaymentMethodId(cryptoCode)),
+                WalletApproved = await _walletAccess.IsApprovedAsync(storeData.Id),
                 Summary = summary,
                 CryptoCode = cryptoCode,
                 SettlementConfirmationThresholdChoice = settlementThresholdChoice,
@@ -90,7 +91,7 @@ namespace BTCPayServer.Plugins.Zano.Controllers
 
         [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
         [HttpGet("{cryptoCode}")]
-        public IActionResult GetStoreZanoPaymentMethod(string cryptoCode)
+        public async Task<IActionResult> GetStoreZanoPaymentMethod(string cryptoCode)
         {
             cryptoCode = cryptoCode.ToUpperInvariant();
             if (!_zanoConfiguration.ZanoConfigurationItems.ContainsKey(cryptoCode))
@@ -106,7 +107,7 @@ namespace BTCPayServer.Plugins.Zano.Controllers
                 return NotFound();
             }
 
-            var vm = GetZanoPaymentMethodViewModel(StoreData, cryptoCode,
+            var vm = await GetZanoPaymentMethodViewModel(StoreData, cryptoCode,
                 StoreData.GetStoreBlob().GetExcludedPaymentMethods());
             return View("/Views/Zano/GetStoreZanoPaymentMethod.cshtml", vm);
         }
@@ -129,7 +130,7 @@ namespace BTCPayServer.Plugins.Zano.Controllers
 
             if (!ModelState.IsValid)
             {
-                var vm = GetZanoPaymentMethodViewModel(StoreData, cryptoCode,
+                var vm = await GetZanoPaymentMethodViewModel(StoreData, cryptoCode,
                     StoreData.GetStoreBlob().GetExcludedPaymentMethods());
                 vm.Enabled = viewModel.Enabled;
                 vm.SettlementConfirmationThresholdChoice = viewModel.SettlementConfirmationThresholdChoice;
@@ -264,6 +265,7 @@ namespace BTCPayServer.Plugins.Zano.Controllers
             public ZanoRpcProvider.ZanoSummary Summary { get; set; }
             public string CryptoCode { get; set; }
             public bool Enabled { get; set; }
+            public bool WalletApproved { get; set; }
 
             [Display(Name = "Consider the invoice settled when the payment transaction ...")]
             public ZanoSettlementThresholdChoice SettlementConfirmationThresholdChoice { get; set; }

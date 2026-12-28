@@ -32,14 +32,15 @@ Built by forking the Monero BTCPay plugin and adapting it for Zano's RPC API.
 1. Go to https://testnet.btcpay.zano.me
 2. Sign in with your QA account. Register an administrator only on a fresh disposable instance.
 3. Create a store (any name)
-4. In the left sidebar under **Wallets**, click **Zano**
-5. **Verify**: The settings page shows:
+4. In the left sidebar under **Wallets**, click **Zano assets**, then **Approve shared wallet access**. Without it, invoices of the store offer no ZANO.
+5. In the left sidebar, click **Zano**
+6. **Verify**: The settings page shows:
    - Node available: True
    - Wallet RPC available: True
    - Synced: True (with current block height)
-6. Check **Enabled**
-7. Set "Consider the invoice settled when the payment transaction..." to **Zero Confirmation**
-8. Click **Save**
+7. Check **Enabled**
+8. Set "Consider the invoice settled when the payment transaction..." to **Zero Confirmation**
+9. Click **Save**
 
 **Expected**: Green success message, Zano stays enabled on page reload.
 
@@ -132,7 +133,7 @@ See the repository README for the integration suite's node and wallet requiremen
 | "Node available: False" | Daemon RPC unreachable — check BTCPAY_ZANO_DAEMON_URI |
 | "Wallet RPC available: False" | simplewallet not running or wrong port |
 | "Synced: False" | Daemon still syncing — wait or use a synced remote node |
-| Invoice shows no Zano option | Zano not enabled for this store |
+| Invoice shows no Zano option | Zano not enabled for this store, or the store is not approved yet (**Zano assets**) |
 | Payment not detected | Check wallet sync, paged get_recent_txs_and_info2 results, and matching payment ID and asset |
 | Wrong amount displayed | Divisibility issue (should be 12 decimal places) |
 | Address doesn't start with iZ | Integrated address generation failed — check make_integrated_address RPC |
