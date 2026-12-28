@@ -31,8 +31,9 @@
         {
             <div class="alert alert-info mt-4">
                 <p>To accept Zano payments, you need a Zano wallet running in RPC mode.</p>
-                <p>Start <code>simplewallet</code> with <code>--rpc-bind-port</code> and configure <code>BTCPAY_ZANO_WALLET_DAEMON_URI</code> to point to it.</p>
-                <p>For view-only monitoring, create a watch-only wallet using <code>simplewallet --save_watch_only</code> first.</p>
+                <p>Start <code>simplewallet</code> with <code>--rpc-bind-port</code> and <code>--unsecure-no-auth</code>, and configure <code>BTCPAY_ZANO_WALLET_DAEMON_URI</code> to point to it. The wallet then asks for no login, so only BTCPay Server may reach this port.</p>
+                <p>For a server that can only receive, run a watch-only copy of the wallet here. Make the copy on another computer with <code>simplewallet --wallet-file &lt;wallet&gt; --offline-mode save_watch_only &lt;copy&gt;</code>.</p>
+                <p class="mb-0">The <a href="https://github.com/hyle-team/btcpayserver-zano-plugin#setup" target="_blank" rel="noreferrer noopener" class="alert-link">setup guide</a> shows every step.</p>
             </div>
         }
 
