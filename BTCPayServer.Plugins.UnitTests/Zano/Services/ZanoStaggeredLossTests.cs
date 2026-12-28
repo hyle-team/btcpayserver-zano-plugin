@@ -57,7 +57,6 @@ public class ZanoStaggeredLossTests
         Assert.DoesNotContain(listener.Sent, s => s.Notification is ZanoReconciliationHeldNotification);
     }
 
-    // The extra load is one lookup per payment and incident, not one per poll.
     // The notification, and the log line next to it.
     [Theory]
     [InlineData(InvoiceStatus.New, "NEW invoice invoice-1 ", "The payment no longer counts, so the invoice can expire")]
@@ -111,13 +110,33 @@ public class ZanoStaggeredLossTests
         Assert.Contains("A settled invoice stays settled, an open one can go back to New and expire;", body);
     }
 
-    private static string Body(ZanoPaymentReconciliationNotification notification)
+    // Where the payment is now. In the pool the block on record is the one it had.
+    [Theory]
+    [InlineData(0, "reappeared in the mempool (tx abc, unconfirmed)")]
+    [InlineData(2, "is back on chain (tx abc, height 990, 2 conf)")]
+    public void AReturnIsDescribedByThePlaceOfThePayment(long confirmations, string place)
+    {
+        var body = Body(new()
+        {
+            InvoiceId = "invoice-1",
+            TransactionId = "abc",
+            EventKind = ZanoPaymentReconciliationNotification.Kind.PaymentRestored,
+            BlockHeight = 990,
+            Confirmations = confirmations,
+            RestoredStatus = nameof(PaymentStatus.Settled)
+        });
+
+        Assert.Contains($"on invoice invoice-1 {place} and is back in accounting as Settled.", body);
+    }
+
+    internal static string Body(ZanoPaymentReconciliationNotification notification)
     {
         var vm = new NotificationViewModel();
         ((INotificationHandler)new ZanoPaymentReconciliationNotification.Handler(Mock.Of<LinkGenerator>(), new BTCPayServerOptions())).FillViewModel(notification, vm);
         return vm.Body;
     }
 
+    // The extra load is one lookup per payment and incident, not one per poll.
     [Fact]
     public async Task OtherPaymentsAreAskedOnceMoreWhenOneGoesMissing()
     {

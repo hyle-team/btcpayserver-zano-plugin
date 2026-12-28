@@ -552,6 +552,40 @@ public class ZanoReorganizationTests
         Assert.Single(listener.Sent);
     }
 
+    // It was reported as lost and is back in the pool, which is enough without confirmations.
+    // The wallet can list it at once or later. The store is told where the payment is now. The
+    // block it had stays on record, or the wallet's waiting row would hide the next loss.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task APaymentThatIsBackInThePoolCanBeLostAgain(bool walletListsItAtOnce)
+    {
+        var (listener, invoice) = Settled(0);
+        var row = listener.Endpoints.WalletReceipts[0];
+        ReplaceBlocks(listener);
+        listener.Endpoints.DaemonLacks.Add(Tx(1));
+        await listener.PollAsync(Checks);
+        AssertStatus(PaymentStatus.Unaccounted, invoice);
+
+        listener.Endpoints.DaemonLacks.Clear();
+        listener.Endpoints.DaemonKnows.Add(Tx(1));
+        if (!walletListsItAtOnce)
+        {
+            listener.Endpoints.WalletReceipts.Clear();
+        }
+        await listener.PollAsync(1);
+        AssertStatus(PaymentStatus.Settled, invoice);
+        Assert.Contains("reappeared in the mempool", ZanoStaggeredLossTests.Body((ZanoPaymentReconciliationNotification)listener.Sent[1].Notification));
+        Assert.Equal((row.Height, 0L), (Details(invoice).BlockHeight, Details(invoice).ConfirmationCount));
+
+        listener.Endpoints.WalletReceipts.Clear();
+        listener.Endpoints.WalletReceipts.Add(row);
+        listener.Endpoints.DaemonLacks.Add(Tx(1));
+        await listener.PollAsync(Checks);
+        AssertStatus(PaymentStatus.Unaccounted, invoice);
+        Assert.Equal(3, listener.Sent.Count);
+    }
+
     // It settled without confirmations and never had a block. The wallet lists it while it is
     // in the pool of its node. That is enough, whatever the daemon says.
     [Fact]
