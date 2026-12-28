@@ -346,9 +346,9 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
         return (listener, invoice, handler, rpc, height);
     }
 
-    // The answer of a wallet that has a payment in this block.
+    // The answer of a wallet with its spend key that has a payment in this block.
     internal static ZanoWalletCheck WalletCounts(string tx, string paymentId, long blockHeight, decimal amount) =>
-        new(new ZanoWalletLedger(new GetWalletInfoResponse { CurrentHeight = blockHeight }, [paymentId],
+        new(new ZanoWalletLedger(new GetWalletInfoResponse { CurrentHeight = blockHeight, IsWatchOnly = false }, [paymentId],
             [new Payment { TxHash = tx, PaymentId = paymentId, BlockHeight = blockHeight, Amount = amount }], []), new ZanoWalletMemory(), false);
 
     internal sealed class ProbeFixture : IDisposable
