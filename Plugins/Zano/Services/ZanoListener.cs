@@ -291,15 +291,16 @@ namespace BTCPayServer.Plugins.Zano.Services
                     .Where(t => t.Ctx.CryptoCode == ctx.CryptoCode && (t.SettledBlock == 0 || t.Candidate.Height > 0))
                     .Select(t => DropDetectionKey(t.Candidate.TxHash, t.Candidate.PaymentId, t.Candidate.AssetId))
                     .ToHashSet(StringComparer.OrdinalIgnoreCase), StringComparer.OrdinalIgnoreCase);
+                HashSet<string> unsaved;
                 using (var lookupBudget = StartBudget(ProbeBudgetPerPass, cancellationToken))
                 {
-                    await ProcessTransfersAsync(walletGroup.WalletKey, transfers, unmatched, daemonFollowsWalletChain, evidence, answers, stats,
+                    unsaved = await ProcessTransfersAsync(walletGroup.WalletKey, transfers, unmatched, daemonFollowsWalletChain, evidence, answers, stats,
                         lookupBudget.Token, cancellationToken);
                 }
 
                 using var probeBudget = StartBudget(ProbeBudgetPerPass, cancellationToken);
                 await ReconcileWalletGroupAsync(walletGroup, perCrypto, allPaymentsLoaded, matchedByCrypto, daemonFollowsWalletChain,
-                    evidence, answers, stats, probeBudget.Token, cancellationToken);
+                    unsaved, evidence, answers, stats, probeBudget.Token, cancellationToken);
 
                 if (daemonFollowsWalletChain is not true)
                 {
@@ -538,8 +539,9 @@ namespace BTCPayServer.Plugins.Zano.Services
         }
 
         // Prove the placement of each transaction on the daemon's chain before its new or existing
-        // payments advance, in the order of ZanoLookupQueue, until the time is up.
-        private async Task ProcessTransfersAsync(
+        // payments advance, in the order of ZanoLookupQueue, until the time is up. Returns the
+        // payments whose change could not be saved.
+        private async Task<HashSet<string>> ProcessTransfersAsync(
             string walletKey, List<MatchedTransfer> transfers, ZanoUnmatchedReceipts unmatched, bool? daemonFollowsWalletChain,
             ZanoLossEvidence evidence, DaemonAnswers answers, ZanoReconciliationStats stats, CancellationToken probeToken, CancellationToken cancellationToken)
         {
@@ -547,6 +549,7 @@ namespace BTCPayServer.Plugins.Zano.Services
             var newestFirst = transfers.OrderByDescending(t => t.Candidate.Height > 0 ? t.Candidate.Height : long.MaxValue)
                 .GroupBy(t => t.Candidate.TxHash, StringComparer.OrdinalIgnoreCase).ToList();
             var byTransaction = newestFirst.ToDictionary(t => t.Key, t => t.ToList(), StringComparer.OrdinalIgnoreCase);
+            var unsaved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var lookup in queue.StartPass(newestFirst.Select(t => new ZanoLookup(t.Key, t.Min(p => p.Kind))).ToList()))
             {
                 if (probeToken.IsCancellationRequested)
@@ -569,6 +572,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                         // One payment that cannot be saved must not keep the others from their turn.
                         _logger.LogError(ex, "Zano: saving the payment {Tx} to invoice {InvoiceId} failed; it is tried again on the next poll",
                             payment.Candidate.TxHash, payment.Match.Invoice.Id);
+                        unsaved.Add(WorkKey(payment.Ctx.CryptoCode, payment.Match.Invoice.Id, $"{payment.Candidate.TxHash}#{payment.Candidate.PaymentId}"));
                     }
                 }
                 if (!answered)
@@ -584,6 +588,7 @@ namespace BTCPayServer.Plugins.Zano.Services
             {
                 unmatched.NotReached($"{payment.Candidate.TxHash}#{payment.Candidate.PaymentId}");
             }
+            return unsaved;
         }
 
         // False when the time ran out before the daemon had said enough.
@@ -747,6 +752,7 @@ namespace BTCPayServer.Plugins.Zano.Services
             bool allPaymentsLoaded,
             Dictionary<string, HashSet<string>> matchedByCrypto,
             bool? daemonFollowsWalletChain,
+            HashSet<string> unsaved,
             ZanoLossEvidence evidence,
             DaemonAnswers answers,
             ZanoReconciliationStats stats,
@@ -769,7 +775,7 @@ namespace BTCPayServer.Plugins.Zano.Services
             var probeCircuitOpen = false;
             var due = new List<(CryptoScanContext Ctx, InvoiceEntity Invoice, PaymentEntity Payment, ZanoPaymentData Details)>();
             var dueKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            evidence.Retain(work.Where(r => r.Payment.Status == PaymentStatus.Settled)
+            evidence.Retain(work.Where(r => r.Payment.Status == PaymentStatus.Settled || unsaved.Contains(r.Key))
                 .Select(r => r.Key).ToHashSet(StringComparer.OrdinalIgnoreCase));
 
             for (var i = 0; i < work.Count; i++)
@@ -1086,7 +1092,7 @@ namespace BTCPayServer.Plugins.Zano.Services
             // a follow-up write only once the notification store accepted it.
             foreach (var ctx in perCrypto)
             {
-                await DeliverPendingAlertsAsync(ctx, cancellationToken);
+                await DeliverPendingAlertsAsync(ctx, unsaved, cancellationToken);
             }
             await AlertHeldPaymentsAsync(work.Select(r => (r.Ctx, r.Invoice, r.Payment)), now);
         }
@@ -1170,9 +1176,10 @@ namespace BTCPayServer.Plugins.Zano.Services
         // persisted by BTCPay's notification store. Runs after the state write, so an
         // alert never exists without its state; a crash between the two just leaves the
         // record in place and this method sends it on the next pass under the same
-        // episode identifier. Delivery for a payment stops at the first failure so
-        // ordering (loss before its restore) is preserved.
-        private async Task DeliverPendingAlertsAsync(CryptoScanContext ctx, CancellationToken cancellationToken)
+        // episode identifier. Payments in unsaved wait for the next pass, which may find them
+        // in their old state and record the same alert again. Delivery for a payment stops at
+        // the first failure so ordering (loss before its restore) is preserved.
+        private async Task DeliverPendingAlertsAsync(CryptoScanContext ctx, HashSet<string> unsaved, CancellationToken cancellationToken)
         {
             var now = UtcNow;
             var cleared = new List<PaymentEntity>();
@@ -1181,7 +1188,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                 foreach (var payment in invoiceCtx.ExistingPayments)
                 {
                     var details = ctx.Handler.ParsePaymentDetails(payment.Details);
-                    if (details == null || !details.HasPendingAlert)
+                    if (details == null || !details.HasPendingAlert || unsaved.Contains(WorkKey(ctx.CryptoCode, invoiceCtx.Invoice.Id, payment.Id)))
                     {
                         continue;
                     }
