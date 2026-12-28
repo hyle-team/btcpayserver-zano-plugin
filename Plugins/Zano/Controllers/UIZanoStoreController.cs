@@ -217,7 +217,7 @@ namespace BTCPayServer.Plugins.Zano.Controllers
                 await _storeRepository.UpdateStore(storeData);
             }
 
-            TempData["StatusMessage"] = "Zano asset whitelist updated.";
+            TempData[WellKnownTempData.SuccessMessage] = StringLocalizer["Zano asset whitelist updated."].Value;
             return RedirectToAction(nameof(StoreZanoAssets), new { storeId = storeData.Id });
         }
 
