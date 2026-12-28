@@ -442,7 +442,9 @@ namespace BTCPayServer.Plugins.Zano.Services
                 {
                     break;
                 }
-                offset += PageSize;
+                // The wallet puts transfers that wait for a block on top of the first page and
+                // does not count them, so a full page can end before row offset + PageSize.
+                offset = result.LastItemIndex >= offset ? (int)result.LastItemIndex + 1 : offset + PageSize;
                 // Falling out of the loop via MaxPages leaves complete=false: the history is
                 // deeper than our cap, so this pass has not fetched its complete history.
             }

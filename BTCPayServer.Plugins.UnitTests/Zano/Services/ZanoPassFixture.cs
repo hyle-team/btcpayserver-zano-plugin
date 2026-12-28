@@ -49,6 +49,25 @@ internal static class ZanoPassFixture
         SubtransfersByPid = [new() { PaymentId = Pid(n), Subtransfers = [new() { Amount = 1_000_000_000_000m, AssetId = asset ?? ZanoAssets.NativeAssetId, IsIncome = true }] }]
     };
 
+    // One page of the wallet's history, as get_recent_txs_and_info2 fills it (wallet2::
+    // get_recent_transfers_history). Transfers that wait for a block come on top of the first
+    // page and take up its rows. Only the others have an index and count for the offset.
+    public static GetRecentTxsAndInfo2Response HistoryPage(IReadOnlyCollection<ZanoTransfer> waiting, IReadOnlyList<ZanoTransfer> history, int offset, int count)
+    {
+        var page = new GetRecentTxsAndInfo2Response { Transfers = offset == 0 ? [.. waiting] : [] };
+        for (var i = offset; i < history.Count; i++)
+        {
+            page.TotalTransfers = history.Count;
+            page.LastItemIndex = i;
+            page.Transfers.Add(history[i]);
+            if (page.Transfers.Count >= count)
+            {
+                break;
+            }
+        }
+        return page;
+    }
+
     // Settled payments one joint miss short of the drop threshold, which the fake
     // endpoints no longer know about.
     public static InvoiceEntity[] LostPayments(int count, InvoiceStatus status = InvoiceStatus.Settled) =>
@@ -270,8 +289,8 @@ internal static class ZanoPassFixture
             switch (method)
             {
                 case "get_recent_txs_and_info2":
-                    List<ZanoTransfer> rows = [new() { TxHash = AnchorTx, Height = AnchorHeight }, .. WalletReceipts];
-                    body = new { result = new GetRecentTxsAndInfo2Response { Transfers = rows.Skip(parameters.Value<int>("offset")).Take(parameters.Value<int>("count")).ToList() } };
+                    var rows = WalletReceipts.Prepend(new() { TxHash = AnchorTx, Height = AnchorHeight }).ToLookup(row => row.Height == 0);
+                    body = new { result = HistoryPage(rows[true].ToList(), rows[false].ToList(), parameters.Value<int>("offset"), parameters.Value<int>("count")) };
                     break;
                 case "get_bulk_payments":
                     body = new { result = new { payments = WalletStillLists.Select(tx => new { tx_hash = tx }) } };

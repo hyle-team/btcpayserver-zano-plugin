@@ -385,7 +385,12 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
     internal sealed class HistoryTransport : HttpMessageHandler
     {
         public int Pages { get; private set; }
+
+        // Newest first. Null is a history without an end and without a payment of ours.
         public object[]? Receipts { get; set; }
+
+        // Transfers that wait for a block: on top of the first page and without an index.
+        public object[] Waiting { get; set; } = [];
         public Dictionary<string, string> Addresses { get; } = [];
         public int AddressLookups { get; private set; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -403,11 +408,17 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
             Assert.Equal("get_recent_txs_and_info2", payload.Value<string>("method"));
             var offset = payload["params"]!["offset"]!.Value<int>();
             Pages++;
-            var transfers = Receipts ?? Enumerable.Range(offset, 200)
+            var history = Receipts ?? Enumerable.Range(offset, 200)
                 .Select(i => (object)new { tx_hash = $"other-{i}", subtransfers_by_pid = Array.Empty<object>() }).ToArray();
+            var result = new JObject
+            {
+                ["transfers"] = JArray.FromObject(offset == 0 ? Waiting.Concat(history) : history),
+                ["total_transfers"] = Receipts?.Length ?? 1_000_000,
+                ["last_item_index"] = Math.Max(0, offset + history.Length - 1)
+            };
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new StringContent(new JObject { ["result"] = new JObject { ["transfers"] = JArray.FromObject(transfers) } }.ToString(), Encoding.UTF8, "application/json")
+                Content = new StringContent(new JObject { ["result"] = result }.ToString(), Encoding.UTF8, "application/json")
             };
         }
     }

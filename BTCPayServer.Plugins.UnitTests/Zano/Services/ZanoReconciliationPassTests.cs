@@ -254,6 +254,21 @@ public class ZanoReconciliationPassTests
             (e.Message.Contains(AnchorTx, StringComparison.Ordinal) || e.Message.Contains(Tx(1), StringComparison.Ordinal) || e.Message.Contains(Pid(1), StringComparison.Ordinal)));
     }
 
+    // Five transfers wait for a block, so the first page of 200 rows ends with the 195th of the
+    // others. The payment is the 197th.
+    [Fact]
+    public async Task APaymentBetweenTwoPagesOfTheHistoryIsRecorded()
+    {
+        var waiting = Enumerable.Range(1000, 5).Select(n => Receipt(n)).ToList();
+        waiting.ForEach(row => row.Height = 0);
+        var rpc = new FakeRpc { WalletReceipts = [.. waiting, .. Enumerable.Range(2, 195).Select(n => Receipt(n)), Receipt(1), Receipt(500)] };
+        var listener = new PassListener(rpc, [Invoice(1, InvoiceStatus.New, null)]);
+
+        await listener.RunAsync();
+
+        Assert.Equal($"{Tx(1)}#{Pid(1)}", Assert.Single(listener.Recorded).Id);
+    }
+
     // A payment on an expired or invalid invoice advances once, then is left alone.
     [Theory]
     [InlineData(InvoiceStatus.Expired, PaymentStatus.Processing, 1)]
