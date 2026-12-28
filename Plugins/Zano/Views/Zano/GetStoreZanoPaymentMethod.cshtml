@@ -23,6 +23,7 @@
                     <li class="list-group-item">Wallet RPC available: @Model.Summary.WalletAvailable</li>
                     <li class="list-group-item">Last updated: @Model.Summary.UpdatedAt</li>
                     <li class="list-group-item">Synced: @Model.Summary.Synced (@Model.Summary.CurrentHeight / @Model.Summary.TargetHeight)</li>
+                    <partial name="/Views/Zano/ZanoWalletKind.cshtml" model="Model" />
                 </ul>
             </div>
         }
