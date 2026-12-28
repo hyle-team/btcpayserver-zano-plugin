@@ -156,16 +156,18 @@ internal static class ZanoPassFixture
 
     // Runs real passes; invoices, payment writes and notifications stay in memory. scanned
     // is what core and the reconciliation selection return, Database what a lookup finds.
-    public sealed class PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener> logger, ZanoSpecificBtcPayNetwork network, ZanoRpcProvider provider)
-        : ZanoListener(null, new EventAggregator(new Logs()), provider, Configuration(),
+    public sealed class PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener> logger, ZanoSpecificBtcPayNetwork network, ZanoRpcProvider provider, EventAggregator events)
+        : ZanoListener(null, events, provider, Configuration(),
             new BTCPayNetworkProvider([network], new NBXplorerNetworkProvider(ChainName.Regtest), new Logs()), logger,
             new PaymentMethodHandlerDictionary([new ZanoPaymentMethodHandler(network, provider, null)]), null, null)
     {
         public PassListener(FakeRpc rpc, InvoiceEntity[] scanned, ILogger<ZanoListener>? logger = null)
             : this(rpc, scanned, logger ?? new CapturingLogger(),
-                new ZanoSpecificBtcPayNetwork { CryptoCode = "ZANO", Divisibility = 12, AssetId = ZanoAssets.NativeAssetId, IsNative = true }, Rpc(rpc))
+                new ZanoSpecificBtcPayNetwork { CryptoCode = "ZANO", Divisibility = 12, AssetId = ZanoAssets.NativeAssetId, IsNative = true }, Rpc(rpc), new(new Logs()))
         {
         }
+
+        public EventAggregator Events { get; } = events;
 
         public List<PaymentEntity> Updated { get; } = [];
         public List<(INotificationScope Scope, BaseNotification Notification)> Sent { get; } = [];

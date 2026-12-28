@@ -1,5 +1,6 @@
 using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
+using BTCPayServer.Events;
 using BTCPayServer.Plugins.Zano;
 using BTCPayServer.Plugins.Zano.RPC.Models;
 using BTCPayServer.Plugins.Zano.Services;
@@ -67,6 +68,32 @@ public class ZanoLatePaymentTests
 
         Assert.Equal($"{Tx(2)}#{Pid(1)}", Assert.Single(listener.Recorded).Id);
         Assert.Empty(listener.Updated);
+    }
+
+    // BTCPay stopped after it had saved the payment and before it looked at the invoice. The
+    // payment is worth 1 ZANO.
+    [Theory]
+    [InlineData(InvoiceStatus.Expired, InvoiceExceptionStatus.None, 1, true)]
+    [InlineData(InvoiceStatus.Expired, InvoiceExceptionStatus.PaidPartial, 1, true)]
+    [InlineData(InvoiceStatus.Expired, InvoiceExceptionStatus.PaidLate, 1, false)]
+    [InlineData(InvoiceStatus.Expired, InvoiceExceptionStatus.None, 2, true)]
+    [InlineData(InvoiceStatus.Expired, InvoiceExceptionStatus.PaidPartial, 2, false)]
+    [InlineData(InvoiceStatus.Invalid, InvoiceExceptionStatus.None, 1, false)]
+    [InlineData(InvoiceStatus.Settled, InvoiceExceptionStatus.None, 1, false)]
+    public async Task AnExpiredInvoiceCatchesUpWithItsSavedPayment(InvoiceStatus status, InvoiceExceptionStatus exception, int price, bool needsUpdate)
+    {
+        var invoice = Invoice(1, status, PaymentStatus.Settled);
+        (invoice.ExceptionStatus, invoice.Price) = (exception, price);
+        invoice.UpdateTotals();
+        var listener = new PassListener(new FakeRpc { WalletReceipts = [Receipt(1)] }, [invoice]);
+        var updates = new List<string>();
+        using var subscription = listener.Events.Subscribe<InvoiceNeedUpdateEvent>(e => updates.Add(e.InvoiceId));
+
+        await listener.PollAsync(1);
+
+        Assert.Equal(needsUpdate ? [invoice.Id] : [], updates);
+        Assert.Empty(listener.Updated);
+        Assert.Empty(listener.Recorded);
     }
 
     [Fact]

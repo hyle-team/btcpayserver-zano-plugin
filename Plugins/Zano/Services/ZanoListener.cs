@@ -2354,6 +2354,10 @@ namespace BTCPayServer.Plugins.Zano.Services
                     if (alreadyExistingPayment.Status == status && (oldDetails?.MissingPollCount ?? 0) == 0
                         && (status == PaymentStatus.Settled ? blockHeight == 0 || oldDetails?.BlockHeight == blockHeight : invoice.Status == InvoiceStatus.Settled))
                     {
+                        if (IsBehindItsPayments(invoice))
+                        {
+                            _eventAggregator.Publish(new InvoiceNeedUpdateEvent(invoice.Id));
+                        }
                         return;
                     }
                     if (alreadyExistingPayment.Status == PaymentStatus.Settled && status == PaymentStatus.Processing)
@@ -2384,6 +2388,15 @@ namespace BTCPayServer.Plugins.Zano.Services
                 paymentsToUpdate.Add((alreadyExistingPayment, invoice));
             }
         }
+
+        // An expired invoice that is not yet "Paid late", or paid partially, although its payment
+        // is saved. BTCPay saves a payment first and then looks at the invoice. When it stops in
+        // between, it does not do that after the start either: only open invoices are looked at
+        // then (InvoiceWatcher, which also has the rule for the two states).
+        private static bool IsBehindItsPayments(InvoiceEntity invoice)
+            => invoice.Status == InvoiceStatus.Expired
+               && invoice.GetPayments(true).Count > 0
+               && invoice.ExceptionStatus != (invoice.IsUnderPaid ? InvoiceExceptionStatus.PaidPartial : InvoiceExceptionStatus.PaidLate);
 
         private bool GetStatus(ZanoPaymentData details, SpeedPolicy speedPolicy)
             => GetStatus(details, speedPolicy, UtcNow.ToUnixTimeSeconds());
