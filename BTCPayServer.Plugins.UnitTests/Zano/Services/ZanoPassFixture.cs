@@ -296,7 +296,7 @@ internal static class ZanoPassFixture
 
         internal override Task UpdatePaymentsAsync(List<PaymentEntity> payments)
         {
-            if (FailUpdates-- > 0)
+            if (FailUpdates-- > 0 || payments.Any(p => CannotSave.Contains(p.Id.Split('#')[0])))
             {
                 throw new InvalidOperationException("database unavailable");
             }

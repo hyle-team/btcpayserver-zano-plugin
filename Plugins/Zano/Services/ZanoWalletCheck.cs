@@ -52,6 +52,9 @@ namespace BTCPayServer.Plugins.Zano.Services
         // Until then the outputs are not asked for, because they could not be read.
         public DateTimeOffset NoOutputsUntil { get; set; }
 
+        // When payments that the shop was told about are looked at again, if there is no other reason.
+        public DateTimeOffset NextToldPayments { get; set; }
+
         // When the wallet is asked again although no payment needs it.
         public DateTimeOffset NextRoutineRead { get; set; }
 
@@ -75,7 +78,8 @@ namespace BTCPayServer.Plugins.Zano.Services
         internal const int MaxOutputsFailures = 3;
         internal static readonly TimeSpan OutputsRetryInterval = TimeSpan.FromHours(1);
 
-        // A payment the shop was told about does not need the long list on every poll.
+        // A payment the shop was told about does not need the long list on every poll, and on a
+        // closed invoice it does not need every poll.
         internal static readonly TimeSpan ToldPaymentsInterval = TimeSpan.FromMinutes(10);
 
         // Often enough to see every spent output of a watch-only wallet before it is removed.
@@ -205,7 +209,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                 if (ledger.Outputs.RemovedUnseen > 0 && memory.IsFirst("removed"))
                 {
                     logger.LogWarning(
-                        "Zano: the watch-only wallet has removed spent outputs from its list before the plugin read it, at least {Count}. A payment that has the same key as one of them cannot be recognized. Look at large payments in the wallet that can spend",
+                        "Zano: the watch-only wallet has removed spent outputs from its list before the plugin read it, at least {Count}. The plugin does not know them. Look at large payments in the wallet that can spend",
                         ledger.Outputs.RemovedUnseen);
                 }
                 foreach (var transactionId in ledger.NotShown.Where(tx => memory.IsFirst($"not shown {tx}")))

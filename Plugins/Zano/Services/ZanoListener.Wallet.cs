@@ -24,6 +24,8 @@ namespace BTCPayServer.Plugins.Zano.Services
     {
         private readonly ConcurrentDictionary<string, ZanoWalletMemory> _walletMemory = new(StringComparer.Ordinal);
 
+        private ZanoWalletMemory MemoryOf(string walletKey) => _walletMemory.GetOrAdd(walletKey, _ => new ZanoWalletMemory());
+
         // Part of the time for the lookups, which keep the rest (see ProbeBudgetPerPass).
         internal static readonly TimeSpan WalletCheckBudget = TimeSpan.FromSeconds(10);
 
@@ -31,7 +33,7 @@ namespace BTCPayServer.Plugins.Zano.Services
             string walletKey, string walletCryptoCode, List<CryptoScanContext> perCrypto, List<MatchedTransfer> transfers,
             (List<ZanoTransfer> Transfers, bool Complete, bool Failed) history, bool? daemonFollowsWalletChain, CancellationToken budget, CancellationToken cancellationToken)
         {
-            var memory = _walletMemory.GetOrAdd(walletKey, _ => new ZanoWalletMemory());
+            var memory = MemoryOf(walletKey);
             memory.SpentOutputs ??= await LoadSpentOutputsAsync();
             var now = UtcNow;
             var recorded = perCrypto
@@ -160,10 +162,9 @@ namespace BTCPayServer.Plugins.Zano.Services
         }
 
         // Whether the wallet counted this payment and does not any more, because another block of
-        // the same height has replaced the one on record. One that waits again is asked about in
-        // its next block.
+        // the same height has replaced the one on record.
         private static bool IsTakenBack(ZanoWalletCheck wallet, PaymentEntity payment, ZanoPaymentData details)
-            => wallet.MayRefuse && IsCountedInItsBlock(details) && !wallet.Ledger.IsWaiting(details.TransactionId) && !wallet.IsSettledWithAnotherWallet(payment);
+            => wallet.MayRefuse && IsCountedInItsBlock(details) && !wallet.IsSettledWithAnotherWallet(payment);
 
         // What BTCPay recorded, in the units of the wallet.
         private static decimal AtomicAmount(ZanoPaymentMethodHandler handler, InvoiceEntity invoice, PaymentEntity payment)
@@ -191,6 +192,37 @@ namespace BTCPayServer.Plugins.Zano.Services
                && (answer == ZanoWalletAnswer.Counted
                    || current == PaymentStatus.Settled
                    || (details.BlockHeight == 0 && details.NotCounted is null));
+
+        // A payment that the shop was told about can stay like that for good. When nothing else is
+        // open any more, it is looked at every ten minutes. A poll in between costs what it costs
+        // without the payment.
+        private bool IsEarlyForToldPayments(string walletKey, List<CryptoScanContext> perCrypto)
+        {
+            var now = UtcNow;
+            if (perCrypto.Count == 0 || perCrypto.Any(ctx => ctx.ExpandedInvoices.Any(i => i.Invoice.Status is InvoiceStatus.New or InvoiceStatus.Processing
+                    || i.ExistingPayments.Any(p => NeedsEveryPoll(p, ctx.Handler.ParsePaymentDetails(p.Details), now)))))
+            {
+                return false;
+            }
+            var memory = MemoryOf(walletKey);
+            if (now < memory.NextToldPayments)
+            {
+                return true;
+            }
+            memory.NextToldPayments = now + ZanoWalletCheck.ToldPaymentsInterval;
+            return false;
+        }
+
+        // Whether there is another reason to look at this payment of a closed invoice.
+        private static bool NeedsEveryPoll(PaymentEntity payment, ZanoPaymentData details, DateTimeOffset now)
+        {
+            if (details?.NotCounted is null)
+            {
+                return payment.Status == PaymentStatus.Processing || NeedsReconciliation(payment.Status, details, payment.ReceivedTime, now);
+            }
+            details.NotCounted = null;
+            return NeedsReconciliation(payment.Status, details, payment.ReceivedTime, now);
+        }
 
         // Puts the wallet's word into the payment's row. True when the shop had been told that
         // the wallet does not count the payment, and now it does.
@@ -239,7 +271,8 @@ namespace BTCPayServer.Plugins.Zano.Services
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var (key, cryptoCode, invoice, payment, blockHeight, counted, sameKey) in wallet.Refused)
             {
-                // A payment this pass did not load could be lost too.
+                // One that could not be saved must not keep the others from being saved. And a
+                // payment this pass did not load could be lost too.
                 if (unsaved.Contains(key) || (payment.Status == PaymentStatus.Settled && !allPaymentsLoaded))
                 {
                     continue;

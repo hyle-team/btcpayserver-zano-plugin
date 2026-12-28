@@ -211,6 +211,7 @@ public class ZanoWalletConfirmationTests
         Assert.Single(listener.Sent);
 
         listener.Endpoints.WalletLeavesOut.Clear();
+        listener.ClockOffset += ZanoWalletCheck.ToldPaymentsInterval;
         await listener.PollAsync(1);
         AssertStatus(PaymentStatus.Settled, invoice);
         Assert.Equal(Kind.CountedLater, Alert(listener.Sent[^1]).EventKind);
@@ -743,6 +744,23 @@ public class ZanoWalletConfirmationTests
         Assert.Single(listener.Sent);
     }
 
+    // All changes of a poll are saved together. The database does not take one of them, and the
+    // store still hears about the others.
+    [Fact]
+    public async Task APaymentThatCannotBeSavedHoldsUpNoOtherMessage()
+    {
+        var invoices = new[] { 1, 2 }.Select(n => Invoice(n, InvoiceStatus.Processing, PaymentStatus.Processing)).ToArray();
+        var rpc = new FakeRpc { WalletReceipts = [Receipt(1), Receipt(2)], WalletCounts = { [Tx(1)] = 1, [Tx(2)] = 1 } };
+        var listener = new PassListener(rpc, invoices) { CannotSave = { Tx(1) } };
+        await listener.PollAsync(Checks * 2);
+        Assert.Equal(invoices[1].Id, Alert(Assert.Single(listener.Sent)).InvoiceId);
+
+        listener.CannotSave.Clear();
+        await listener.PollAsync(1);
+        Assert.Equal(invoices[0].Id, Alert(listener.Sent[^1]).InvoiceId);
+        Assert.Equal(2, listener.Sent.Count);
+    }
+
     // Three settled payments an hour at most lose their status, whatever the reason. The store
     // hears about all of them.
     [Fact]
@@ -772,11 +790,39 @@ public class ZanoWalletConfirmationTests
         Assert.NotNull(Details(other).NotCounted);
     }
 
+    // Beyond the limit a payment stays Settled, so it cannot settle by itself later.
+    [Fact]
+    public async Task TheMessageFitsAPaymentThatStaysSettled()
+    {
+        var invoices = Enumerable.Range(1, ZanoListener.LossLimit + 1).Select(OfAnOlderVersion).ToArray();
+        var listener = new PassListener(new FakeRpc(), invoices);
+        listener.Endpoints.DaemonKnows.UnionWith(invoices.Select(TxOf));
+        await listener.PollAsync(Checks);
+
+        Assert.Single(invoices, i => i.Payment().Status == PaymentStatus.Settled);
+        Assert.All(invoices, invoice =>
+        {
+            var alert = listener.Sent.Select(s => Alert(s)).Single(a => a.InvoiceId == invoice.Id);
+            Assert.EndsWith(invoice.Payment().Status == PaymentStatus.Settled
+                ? "The payment stays Settled, because the wallet leaves out more than 3 payments. You are told when it counts this one."
+                : "As soon as the wallet counts the payment, it settles by itself.", Text(alert));
+            AssertThePageSaysTheSame(alert, invoice);
+        });
+
+        // Both are true.
+        listener.Endpoints.WalletStillLists.UnionWith(invoices.Select(TxOf));
+        listener.Sent.Clear();
+        await listener.PollAsync(1);
+        AssertStatus(PaymentStatus.Settled, invoices);
+        Assert.Equal(invoices.Select(i => (i.Id, Kind.CountedLater)), listener.Sent.Select(s => (Alert(s).InvoiceId, Alert(s).EventKind)).Order());
+    }
+
     [Fact]
     public async Task ATransactionCountsOnceTowardTheLimit()
     {
+        // The first transaction pays three more invoices. They come when the limit is reached.
         var invoices = Enumerable.Range(1, ZanoListener.LossLimit + 3).Select(OfAnOlderVersion).ToArray();
-        foreach (var invoice in invoices[..^1])
+        foreach (var invoice in invoices[ZanoListener.LossLimit..].Prepend(invoices[0]))
         {
             SetDetail(invoice, "transactionId", Tx(50));
         }
@@ -791,15 +837,23 @@ public class ZanoWalletConfirmationTests
 
     // The right wallet is connected again and counts them. That makes no room for others within
     // the hour, and it does not turn them into losses.
-    [Fact]
-    public async Task ARefusalCountsForAnHourAlsoWhenTheWalletCountsThePaymentSince()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ARefusalCountsForAnHourAlsoWhenTheWalletCountsThePaymentSince(bool inTheHistory)
     {
         var invoices = Enumerable.Range(1, ZanoListener.LossLimit + 1).Select(OfAnOlderVersion).ToArray();
         var (first, last) = (invoices[..^1], invoices[^1]);
         var listener = new PassListener(new FakeRpc(), first);
         listener.Endpoints.DaemonKnows.UnionWith(invoices.Select(TxOf));
+        for (var n = 1; inTheHistory && n <= first.Length; n++)
+        {
+            listener.Endpoints.WalletReceipts.Add(Receipt(n));
+            listener.Endpoints.WalletCounts[Tx(n)] = 1;
+        }
         await listener.PollAsync(Checks);
         AssertStatus(PaymentStatus.Unaccounted, first);
+        listener.Endpoints.WalletCounts.Clear();
         listener.Endpoints.WalletStillLists.UnionWith(first.Select(TxOf));
         await listener.PollAsync(1);
         AssertStatus(PaymentStatus.Settled, first);
@@ -1020,6 +1074,23 @@ public class ZanoWalletConfirmationTests
         Assert.Equal(counts ? 0 : 1, listener.Sent.Count);
     }
 
+    // The history is read anyway, so a payment in it costs no question.
+    [Fact]
+    public async Task TheRowInTheHistoryIsEnoughForAnAssetPayment()
+    {
+        const string code = "ZANOFUSD";
+        var invoice = Invoice(1, InvoiceStatus.Processing, PaymentStatus.Processing, cryptoCode: code);
+        SetDetail(invoice, "assetId", AssetId(code));
+        var rpc = new FakeRpc { WalletReceipts = [Receipt(1, AssetId(code))], WalletAmountsOfAssetsMissing = true };
+        var listener = new PassListener(rpc, [], null, code) { ScannedByCode = { [code] = [invoice] } };
+
+        await listener.PollAsync(1);
+
+        AssertStatus(PaymentStatus.Settled, invoice);
+        Assert.Equal(AnchorHeight, Details(invoice).WalletHeight);
+        Assert.DoesNotContain("search_for_transactions2", rpc.Calls.Keys);
+    }
+
     // Each of these questions is about one payment, so there are at most twenty in a poll. The
     // others follow in the next one. A wallet that refuses them or takes too long keeps only the
     // payments waiting that it is asked about.
@@ -1206,7 +1277,7 @@ public class ZanoWalletConfirmationTests
         AssertStatus(sameKey ? PaymentStatus.Processing : PaymentStatus.Settled, invoice);
         Reason?[] expected = sameKey ? [Reason.SameKey] : [];
         Assert.Equal(expected, listener.Sent.Select(s => Alert(s).NotCountedReason));
-        Assert.DoesNotContain(((CapturingLogger)listener.Log).Entries, e => e.Message.Contains("cannot be recognized", StringComparison.Ordinal));
+        Assert.DoesNotContain(((CapturingLogger)listener.Log).Entries, e => e.Message.Contains("has removed spent outputs", StringComparison.Ordinal));
     }
 
     // To see every spent output in time, the list is read once a day, also in a shop without
@@ -1221,8 +1292,10 @@ public class ZanoWalletConfirmationTests
         for (var day = 1; day <= 3; day++)
         {
             await listener.PollAsync(3);
+            listener.ClockOffset += TimeSpan.FromHours(23);
+            await listener.PollAsync(3);
             Assert.Equal((day, watchOnly ? day : 0), (rpc.Calls["get_wallet_info"], rpc.Calls.GetValueOrDefault("get_outputs")));
-            listener.ClockOffset += TimeSpan.FromDays(1);
+            listener.ClockOffset += TimeSpan.FromHours(1);
         }
     }
 
@@ -1515,7 +1588,7 @@ public class ZanoWalletConfirmationTests
         await listener.PollAsync(1);
 
         Assert.Equal(2, listener.Endpoints.Calls["get_outputs"]);
-        Assert.Single(((CapturingLogger)listener.Log).Entries, e => e.Message.Contains("at least 3. A payment that has the same key", StringComparison.Ordinal));
+        Assert.Single(((CapturingLogger)listener.Log).Entries, e => e.Message.Contains("has removed spent outputs from its list before the plugin read it, at least 3.", StringComparison.Ordinal));
     }
 
     // --- the cost
@@ -1532,6 +1605,89 @@ public class ZanoWalletConfirmationTests
             await listener.PollAsync(1);
             Assert.Equal((1, 3, 1), (rpc.Calls["get_wallet_info"], rpc.Calls["get_bulk_payments"], rpc.Calls["get_outputs"]));
         }
+    }
+
+    // The shop knows about these payments, and their invoices are closed. That can stay so for
+    // years. The other transfers in the wallet fill three pages.
+    [Fact]
+    public async Task RefusedPaymentsAloneAreLookedAtEveryTenMinutes()
+    {
+        var refused = Enumerable.Range(1, ZanoListener.LossLimit + 1).Select(OfAnOlderVersion).Append(Invoice(9, InvoiceStatus.Invalid, PaymentStatus.Processing)).ToArray();
+        var rpc = new FakeRpc { WalletReceipts = Enumerable.Range(100, 500).Select(n => Receipt(n)).ToList() };
+        var listener = new PassListener(rpc, refused);
+        rpc.DaemonKnows.UnionWith(refused.Select(TxOf));
+        await listener.PollAsync(Checks);
+        Assert.Equal(refused.Length, listener.Sent.Count);
+
+        // For two days on every poll, like all settled payments.
+        rpc.Calls.Clear();
+        await listener.PollAsync(4);
+        Assert.Equal((12, 4, 4), (rpc.Calls["get_recent_txs_and_info2"], rpc.Calls["get_wallet_info"], rpc.Calls["get_bulk_payments"]));
+
+        listener.ClockOffset += TimeSpan.FromDays(2);
+        await listener.PollAsync(1);
+        rpc.Calls.Clear();
+        await listener.PollAsync(39);
+        Assert.Equal(("get_recent_txs_and_info2", 39), Assert.Single(rpc.Calls.Select(c => (c.Key, c.Value))));
+
+        rpc.WalletStillLists.UnionWith(refused.Select(TxOf));
+        await listener.PollAsync(1);
+        AssertStatus(PaymentStatus.Settled, refused);
+    }
+
+    // Nothing else waits because of them: no open invoice, no payment that still needs
+    // confirmations on a closed one, none that settled lately, no late payment that has just
+    // arrived, and no undelivered message.
+    [Theory]
+    [InlineData("open invoice")]
+    [InlineData("payment that waits")]
+    [InlineData("settled payment")]
+    [InlineData("late payment")]
+    [InlineData("undelivered message")]
+    public async Task RefusedPaymentsDoNotKeepOthersWaiting(string other)
+    {
+        var refused = Invoice(1, InvoiceStatus.Invalid, PaymentStatus.Processing);
+        var listener = new PassListener(new FakeRpc(), [refused]) { Database = { refused } };
+        var rpc = listener.Endpoints;
+        rpc.DaemonKnows.Add(Tx(1));
+        await listener.PollAsync(Checks);
+        listener.ClockOffset += TimeSpan.FromDays(3);
+        await listener.PollAsync(1);
+
+        // Not looked at in this poll.
+        rpc.WalletStillLists.Add(Tx(1));
+        await listener.PollAsync(1);
+        AssertStatus(PaymentStatus.Processing, refused);
+
+        switch (other)
+        {
+            case "open invoice":
+                rpc.WalletReceipts.Add(Receipt(2));
+                listener.Scanned = [refused, Invoice(2, InvoiceStatus.New, null)];
+                break;
+            case "payment that waits":
+                rpc.WalletReceipts.Add(Receipt(2));
+                listener.Scanned = [refused, Invoice(2, InvoiceStatus.Expired, PaymentStatus.Processing)];
+                break;
+            case "settled payment":
+                rpc.WalletReceipts.Add(Receipt(2));
+                listener.Scanned = [refused, OfAnOlderVersion(2)];
+                SetDetail(listener.Scanned[1], "settledAt", listener.UtcNow.ToUnixTimeSeconds());
+                break;
+            case "late payment":
+                var late = Receipt(1);
+                late.TxHash = Tx(2);
+                rpc.WalletReceipts.Add(late);
+                break;
+            default:
+                SetDetail(refused, "pendingAlerts", new JArray(new JObject { ["kind"] = "NotCounted", ["episode"] = "N1", ["status"] = "Processing" }));
+                break;
+        }
+        await listener.PollAsync(1);
+
+        var payments = listener.Scanned.SelectMany(i => i.GetPayments(false)).ToList();
+        Assert.Equal(other == "undelivered message" ? 1 : 2, payments.Count);
+        Assert.All(payments, p => Assert.Equal((PaymentStatus.Settled, AnchorHeight), (p.Status, p.Details["walletHeight"]?.Value<long>())));
     }
 
     // The check for lost payments needs the height of the wallet too.

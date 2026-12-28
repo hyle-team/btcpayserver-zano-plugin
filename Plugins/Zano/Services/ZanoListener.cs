@@ -246,6 +246,10 @@ namespace BTCPayServer.Plugins.Zano.Services
                     perCrypto.Add(ctx);
                 }
                 var allPaymentsLoaded = walletGroup.CryptoCodes.All(code => available.Contains(code) && !IsScanIncomplete(code));
+                if (IsEarlyForToldPayments(walletGroup.WalletKey, perCrypto))
+                {
+                    perCrypto.Clear();
+                }
 
                 // The wallet is read even when no invoice is being scanned: a transfer may
                 // pay an invoice that closed long ago. With nothing to scan, the read stops
@@ -1672,7 +1676,7 @@ namespace BTCPayServer.Plugins.Zano.Services
         //  - counting toward the loss limit, or the next hold alert waits because of it, or
         //  - an in-flight sub-threshold miss sequence (never abandoned at the boundary), or
         //  - settled without having been in a block, for up to a week, or
-        //  - the store was told that the wallet does not count it, or
+        //  - the store was told that the wallet does not count it (see IsEarlyForToldPayments), or
         //  - Unaccounted and inside the recovery window.
         // A hold is not a sequence in flight: it ends with the settlement window, once the
         // server admins were told about it.

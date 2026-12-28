@@ -91,6 +91,10 @@ public class ZanoWalletOutputsTests
         var removed = await ReadAsync(Answer(Output(1, 2, 2), Output(2, 1, 3), Output(3, 1, 4), Output(4, 1, 1, index: 4)), spent);
         Assert.Equal([5m, 0m, 5m, 5m], new[] { 1, 2, 3, 4 }.Select(tx => removed.RepeatedAmount(Tx(tx), Zano)));
         Assert.Equal((0, 0L), (removed.NewlySpent.Count, removed.RemovedUnseen));
+
+        // Two are missing, and neither of them is the one that is remembered.
+        var others = await ReadAsync(Answer(Output(2, 1, 1, spentHeight: 1160, index: 3), Output(3, 2, 2)), spent);
+        Assert.Equal(2, others.RemovedUnseen);
     }
 
     // When the last outputs are removed, the wallet uses their numbers again.

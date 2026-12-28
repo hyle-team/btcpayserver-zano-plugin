@@ -50,8 +50,8 @@ namespace BTCPayServer.Plugins.Zano.Services
         // removed, the wallet gives their numbers to the next ones.
         public long Removed => _lastId + 1 - Count;
 
-        // At least so many of them were removed before the plugin saw them spent. Another output
-        // with one of these keys is not noticed.
+        // At least so many of them were removed before the plugin saw them spent, so it does not
+        // know their keys.
         public long RemovedUnseen => Math.Max(0, Removed - (_spent.Count - _spentInTheList));
 
         // How much of an asset this transaction brought. Only for the transactions that were

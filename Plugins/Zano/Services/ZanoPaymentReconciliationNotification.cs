@@ -1,6 +1,7 @@
 using BTCPayServer.Abstractions.Contracts;
 using BTCPayServer.Configuration;
 using BTCPayServer.Controllers;
+using BTCPayServer.Data;
 using BTCPayServer.Plugins.Zano.Payments;
 using BTCPayServer.Services.Invoices;
 using BTCPayServer.Services.Notifications;
@@ -82,7 +83,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                         $"(tx {Short(n.TransactionId)}, unconfirmed) and is back in accounting as {n.RestoredStatus}.",
                     Kind.NotCounted =>
                         NotCountedText($"of {n.Amount} on invoice {n.InvoiceId} (tx {Short(n.TransactionId)})", n.Counted, n.NotCountedReason,
-                            $" The invoice is {n.InvoiceStatus}, the payment {n.RestoredStatus}."),
+                            $" The invoice is {n.InvoiceStatus}, the payment {n.RestoredStatus}.", n.RestoredStatus == nameof(PaymentStatus.Settled)),
                     Kind.CountedLater =>
                         $"The connected wallet now counts the Zano payment on invoice {n.InvoiceId} (tx {Short(n.TransactionId)}, height {n.BlockHeight}, {n.Confirmations} conf). The payment is {n.RestoredStatus}.",
                     _ => $"Zano reconciliation event on invoice {n.InvoiceId}."
@@ -91,9 +92,10 @@ namespace BTCPayServer.Plugins.Zano.Services
             // The same for the page of the invoice, as long as the wallet does not count the payment.
             internal static string NoticeOf(PaymentEntity payment, ZanoPaymentData details)
                 => NotCountedText($"of {ZanoListener.FormatAmount(payment.Value, payment.Currency)} (tx {Short(details.TransactionId)})",
-                    details.NotCounted.Counted is { } counted ? ZanoListener.FormatAmount(counted, payment.Currency) : null, ReasonOf(details.NotCounted), "");
+                    details.NotCounted.Counted is { } counted ? ZanoListener.FormatAmount(counted, payment.Currency) : null, ReasonOf(details.NotCounted), "", payment.Status == PaymentStatus.Settled);
 
-            private static string NotCountedText(string payment, string counted, Reason? reason, string status)
+            // A payment stays Settled when it is one too many for LossLimit.
+            private static string NotCountedText(string payment, string counted, Reason? reason, string status, bool staysSettled)
                 => reason switch
                 {
                     Reason.OtherWallet =>
@@ -108,7 +110,10 @@ namespace BTCPayServer.Plugins.Zano.Services
                     _ =>
                         $"The connected wallet does not count the Zano payment {payment}, although it is in a block.{status} " +
                         "Do not hand over goods for it before you have looked at this transaction in the wallet. An ordinary reason is that the wallet was exchanged or restored recently: " +
-                        "then connect the one that received the payment. As soon as the wallet counts the payment, it settles by itself."
+                        "then connect the one that received the payment. " +
+                        (staysSettled
+                            ? $"The payment stays Settled, because the wallet leaves out more than {ZanoListener.LossLimit} payments. You are told when it counts this one."
+                            : "As soon as the wallet counts the payment, it settles by itself.")
                 };
 
             // Notifications of earlier versions do not have the status.

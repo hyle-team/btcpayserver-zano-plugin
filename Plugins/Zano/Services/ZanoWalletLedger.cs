@@ -177,8 +177,6 @@ namespace BTCPayServer.Plugins.Zano.Services
             return (spendable >= amount ? ZanoWalletAnswer.Counted : ZanoWalletAnswer.NotCounted, spendable);
         }
 
-        public bool IsWaiting(string transactionId) => _waiting.Contains(transactionId);
-
         // The block in which the wallet has a payment.
         public long? ListedAt(string transactionId, string paymentId)
             => _payments[Key(transactionId, paymentId)].Select(p => (long?)p.BlockHeight).Max();
