@@ -21,11 +21,4 @@
         <ProjectReference Include="..\Plugins\Zano\BTCPayServer.Plugins.Zano.csproj" />
     </ItemGroup>
 
-
-    <ItemDefinitionGroup>
-        <ProjectReference>
-            <Properties>StaticWebAssetsEnabled=false</Properties>
-        </ProjectReference>
-    </ItemDefinitionGroup>
-
 </Project>
