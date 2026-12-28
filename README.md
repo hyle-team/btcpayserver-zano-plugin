@@ -60,30 +60,59 @@ Each extra asset appears under **Store Settings > Zano** with its own enable/dis
 
 ## Setup
 
+> [!WARNING]
+> The plugin sends no login to the wallet or the daemon. Whoever can reach the RPC port of the wallet (11212) can send your coins and read the recovery phrase. Keep the RPC ports on the server itself or in a private Docker network, as shown here. Never publish or forward them.
+
+If BTCPay Server runs in Docker, use the commands under [Docker](#docker) instead of steps 1 and 2. A container does not reach `127.0.0.1` of the server.
+
 ### 1. Run Zano daemon
 
 ```bash
-zanod --rpc-bind-ip=0.0.0.0 --rpc-bind-port=11211
+zanod --rpc-bind-ip=127.0.0.1 --rpc-bind-port=11211
 ```
 
 ### 2. Run Zano wallet in RPC mode
 
-Create or open a wallet, then start simplewallet with RPC enabled:
+Create a wallet. The program asks for a new password:
+
+```bash
+simplewallet --generate-new-wallet /path/to/wallet
+```
+
+Show its recovery phrase, write it down and keep it in a safe place. Without the wallet file, only this phrase brings the coins back:
+
+```bash
+simplewallet --wallet-file /path/to/wallet --offline-mode show_seed
+```
+
+The program also offers a password for the phrase. If you set one, you need both to restore the wallet.
+
+Then start the wallet with RPC enabled:
 
 ```bash
 simplewallet --wallet-file /path/to/wallet \
   --password "your-password" \
   --daemon-address 127.0.0.1:11211 \
-  --rpc-bind-port 11212
+  --rpc-bind-ip 127.0.0.1 --rpc-bind-port 11212 --unsecure-no-auth
 ```
 
-For receive-only setups, create a watch-only wallet first:
+`--unsecure-no-auth` starts the wallet without a login. This is only safe as long as nobody else can reach the port.
 
-```bash
-simplewallet --generate-new-wallet /path/to/wallet
-# Then from the wallet prompt:
-save_watch_only /path/to/watch-only-wallet password
-```
+#### Receive-only server
+
+With a watch-only wallet, the server can receive coins but cannot send them. The wallet that can spend, and its recovery phrase, stay on another computer:
+
+1. On the other computer, create a wallet and write down its recovery phrase, as above. No daemon is needed there.
+2. On the same computer, save a watch-only copy. The program asks for the password of the wallet, then for a new password for the copy:
+
+   ```bash
+   simplewallet --wallet-file /path/to/wallet --offline-mode save_watch_only /path/to/watch-only-wallet
+   ```
+
+3. Copy only the file `watch-only-wallet` to the server.
+4. On the server, start the wallet with RPC enabled, as above, but with `--wallet-file /path/to/watch-only-wallet` and the password of the copy.
+
+To send coins, use the wallet on the other computer.
 
 ### 3. Install the plugin
 
@@ -95,31 +124,61 @@ Go to **Store Settings > Zano** to enable it and set your preferred confirmation
 
 ## Docker
 
-A Docker image with zanod and simplewallet is available:
+The Zano team publishes [an image](https://docs.zano.org/docs/build/docker/) with the daemon and the wallet, for x86-64 servers. The commands below start both in the Docker network of BTCPay Server, where only the containers of that network can reach them. BTCPay Server's own Docker installation calls this network `generated_default`. If yours has another name, replace it. `docker network ls` shows all names.
 
-```bash
-docker pull pavelravaga/zano:2.2.0.455
-```
+Do not add `-p` to these commands. `-p 11212:11212` opens the wallet to everybody who can reach the server, even if a firewall such as `ufw` blocks the port.
 
 Run the daemon:
+
 ```bash
-docker run -d --name zanod \
-  -p 11211:11211 \
-  -v zano_data:/data \
-  pavelravaga/zano:2.2.0.455
+docker run -d --name zanod --restart unless-stopped \
+  --network generated_default \
+  -v zanod_data:/home/zano/.Zano \
+  zanoproject/zano-full-node:2.2.3.609
 ```
 
-Run the wallet:
+Create a wallet. The program asks for a new password:
+
 ```bash
-docker run -d --name zano_wallet \
-  -p 11212:11212 \
-  -v zano_wallet:/wallet \
-  --entrypoint simplewallet \
-  pavelravaga/zano:2.2.0.455 \
-  --rpc-bind-ip=0.0.0.0 --rpc-bind-port=11212 \
-  --daemon-address=zanod:11211 \
-  --wallet-file=/wallet/wallet --password=""
+docker run -it --rm -v zano_wallet_data:/home/zano/.Zano \
+  --entrypoint ./simplewallet zanoproject/zano-full-node:2.2.3.609 \
+  --generate-new-wallet .Zano/wallet
 ```
+
+Show its recovery phrase, write it down and keep it in a safe place:
+
+```bash
+docker run -it --rm -v zano_wallet_data:/home/zano/.Zano \
+  --entrypoint ./simplewallet zanoproject/zano-full-node:2.2.3.609 \
+  --wallet-file .Zano/wallet --offline-mode show_seed
+```
+
+For a [receive-only server](#receive-only-server), use this command instead of the last two. It puts the watch-only copy into the volume:
+
+```bash
+docker run -i --rm -v zano_wallet_data:/home/zano/.Zano \
+  --entrypoint sh zanoproject/zano-full-node:2.2.3.609 \
+  -c 'cat > .Zano/wallet' < /path/to/watch-only-wallet
+```
+
+Run the wallet. Here `0.0.0.0` only opens the port inside the Docker network. The server itself opens none:
+
+```bash
+docker run -d --name zano_wallet --restart unless-stopped \
+  --network generated_default \
+  -v zano_wallet_data:/home/zano/.Zano \
+  --entrypoint ./simplewallet zanoproject/zano-full-node:2.2.3.609 \
+  --wallet-file .Zano/wallet --password "your-password" \
+  --daemon-address zanod:11211 \
+  --rpc-bind-ip 0.0.0.0 --rpc-bind-port 11212 --unsecure-no-auth
+```
+
+For BTCPay Server, set `BTCPAY_ZANO_DAEMON_URI=http://zanod:11211` and `BTCPAY_ZANO_WALLET_DAEMON_URI=http://zano_wallet:11212`.
+
+When Zano publishes a new version, use its number instead of `2.2.3.609`. An old daemon does not follow the network after a hard fork.
+
+> [!IMPORTANT]
+> Earlier versions of this page started the wallet with `-p 11212:11212`. If you ran a main network wallet that way on a server that others can reach, its recovery phrase may be known. Closing the port is not enough, because the phrase works on any computer. Remove the container (`docker rm -f zano_wallet`), create a new wallet, and send all coins from the old wallet to it, other assets too. Invoices that are still open pay into the old wallet, so look there again later.
 
 ## Development
 
