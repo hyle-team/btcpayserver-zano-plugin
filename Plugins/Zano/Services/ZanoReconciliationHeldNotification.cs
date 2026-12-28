@@ -5,8 +5,8 @@ using BTCPayServer.Services.Notifications;
 
 namespace BTCPayServer.Plugins.Zano.Services
 {
-    // Operator-facing signal that more settled payments went missing than
-    // ZanoListener.LossLimit allows and are on hold. Sent to server admins, not to stores:
+    // Operator-facing signal that more transactions with settled payments went missing than
+    // ZanoListener.LossLimit allows, and that they are on hold. Sent to server admins, not to stores:
     // the hold spans every store on the wallet, and only the operator can fix the daemon or
     // wallet endpoint. It names the invoices, because if the loss is real nobody else tells
     // their merchants.
@@ -30,7 +30,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                 vm.Type = n.NotificationType;
                 vm.Body =
                     $"{n.PaymentCount} settled Zano {(one ? "payment is" : "payments are")} missing from the daemon and the wallet. " +
-                    $"More than {ZanoListener.LossLimit} went missing within an hour, which usually means a faulty or wrong node, so {(one ? "it stays" : "they stay")} settled. " +
+                    $"More than {ZanoListener.LossLimit} transactions went missing within an hour, which usually means a faulty or wrong node, so {(one ? "it stays" : "they stay")} settled. " +
                     "Check that the daemon and the wallet are healthy and on the same chain. " +
                     $"{(n.InvoiceCount == 1 ? "Invoice" : "Invoices")}: {string.Join(", ", n.InvoiceIds)}{(more > 0 ? $" and {more} more" : "")}. " +
                     "The stores were not notified. If the loss is real, tell them: the server log lists each payment with its store, amount and transaction.";

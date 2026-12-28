@@ -194,9 +194,9 @@ public class ZanoReconciliationPassTests
         var held = Assert.IsType<ZanoReconciliationHeldNotification>(notification);
         Assert.Equal(4, held.PaymentCount);
 
-        // Anchor + four daemon lookups + four wallet lookups.
+        // Daemon: the anchor, four transactions and their block. Wallet: four payments and its height.
         Assert.Contains(logger.Entries, e => e.Level == LogLevel.Debug
-            && e.Message.EndsWith("lookups=9 inconclusive=0 notFound=4 unaccounted=0 held=4", StringComparison.Ordinal));
+            && e.Message.EndsWith("lookups=11 inconclusive=0 notFound=4 unaccounted=0 held=4", StringComparison.Ordinal));
     }
 
     [Fact]

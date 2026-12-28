@@ -37,7 +37,7 @@ namespace BTCPayServer.Plugins.Zano.Payments
         public long? UnaccountedAt { get; set; }
 
         // Unix seconds when this settled payment was put on hold: it went missing, and so did
-        // more others than ZanoListener.LossLimit allows. While this is set the payment is
+        // more transactions than ZanoListener.LossLimit allows. While this is set the payment is
         // never marked Unaccounted, whatever becomes of the others. Cleared when the daemon
         // or the wallet lists the payment again.
         public long? HeldAt { get; set; }

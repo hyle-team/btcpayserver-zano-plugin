@@ -302,6 +302,13 @@ internal static class ZanoPassFixture
         // the pool.
         public Dictionary<string, long> DaemonHeights { get; } = [];
 
+        // The address of the daemon leads to two nodes. One answers about these transactions:
+        // the pool (-1), or null when it does not know them. The blocks come from the other one.
+        public Dictionary<string, long?> OtherNode { get; } = [];
+
+        // The wallet's newest block. It can be behind as well.
+        public long WalletReadUpTo { get; set; } = WalletHeight;
+
         // Their block was replaced. The wallet lists them as waiting, with their old height.
         public HashSet<string> WalletLostBlockOf { get; } = [];
 
@@ -354,9 +361,17 @@ internal static class ZanoPassFixture
             }
         }
 
-        // The next question about these transactions, or "block" and a height, hangs until the
-        // time of that step is over.
+        // The next question about these transactions, about "block" and a height, or about the
+        // "wallet height" hangs until the time of that step is over.
         public HashSet<string> DaemonHangsOnceOn { get; } = [];
+        private void Hang(bool hangs, CancellationToken cancellationToken)
+        {
+            if (hangs)
+            {
+                _budget?.Cancel();
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+        }
         public HashSet<string> WalletStillLists { get; } = [];
         public string? AddressError { get; set; }
         public Dictionary<string, int> Calls { get; } = [];
@@ -381,6 +396,10 @@ internal static class ZanoPassFixture
                     var inBlock = WalletReceipts.Where(row => !IsWaiting(row) && row.SubtransfersByPid.Any(p => ids.Contains(p.PaymentId)));
                     body = new { result = new { payments = WalletStillLists.Union(inBlock.Select(row => row.TxHash)).Select(tx => new { tx_hash = tx }) } };
                     break;
+                case "get_wallet_info":
+                    Hang(DaemonHangsOnceOn.Remove("wallet height"), cancellationToken);
+                    body = new { result = new { current_height = WalletReadUpTo } };
+                    break;
                 case "make_integrated_address":
                     if (AddressError != null)
                     {
@@ -398,23 +417,21 @@ internal static class ZanoPassFixture
                         PassLookups.Add(hash);
                         SpendTime(DaemonHangsOn.Contains(hash), cancellationToken);
                     }
-                    if (DaemonHangsOnceOn.Remove(hash) || (hash != AnchorTx && _daemonAnswers++ >= DaemonAnswersPerPass))
-                    {
-                        _budget?.Cancel();
-                        cancellationToken.ThrowIfCancellationRequested();
-                    }
+                    Hang(DaemonHangsOnceOn.Remove(hash) || (hash != AnchorTx && _daemonAnswers++ >= DaemonAnswersPerPass), cancellationToken);
                     if (DaemonFailsOn.Contains(hash))
                     {
                         body = new { result = new { status = "BUSY" } };
                         break;
                     }
-                    body = DaemonHas(hash)
-                        ? new { result = new { status = "OK", tx_info = new { id = DaemonConfuses.Contains(hash) ? OtherAsset : hash, keeper_block = KeeperBlock(hash) } } }
+                    long? keeperBlock = DaemonHas(hash) ? KeeperBlock(hash) : null;
+                    body = OtherNode.GetValueOrDefault(hash, keeperBlock) is { } keeper
+                        ? new { result = new { status = "OK", tx_info = new { id = DaemonConfuses.Contains(hash) ? OtherAsset : hash, keeper_block = keeper } } }
                         : new { error = new { code = -14, message = "tx is not found" } };
                     break;
                 case "get_blocks_details":
                     var start = parameters.Value<long>("height_start");
-                    SpendTime(DaemonHangsOnceOn.Remove($"block {start}"), cancellationToken);
+                    Hang(DaemonHangsOnceOn.Remove($"block {start}"), cancellationToken);
+                    SpendTime(false, cancellationToken);
                     body = new
                     {
                         result = new
