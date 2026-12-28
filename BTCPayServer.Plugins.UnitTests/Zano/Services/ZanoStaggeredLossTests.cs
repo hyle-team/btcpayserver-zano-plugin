@@ -119,7 +119,7 @@ public class ZanoStaggeredLossTests
         var invoices = Enumerable.Range(1, 4)
             .Select(n => Invoice(n, InvoiceStatus.Settled, PaymentStatus.Settled, missingPolls: n == 1 ? 4 : 0)).ToArray();
         // One daemon answer per pass: the first payment is due before the others were asked.
-        var listener = new PassListener(new FakeRpc { DaemonAnswersPerPass = 1 }, invoices) { Budget = TimeSpan.FromMilliseconds(50) };
+        var listener = new PassListener(new FakeRpc { DaemonAnswersPerPass = 1 }, invoices);
 
         await listener.PollAsync(30, () => AssertStatus(PaymentStatus.Settled, invoices));
 
@@ -136,7 +136,6 @@ public class ZanoStaggeredLossTests
     {
         var (listener, invoices) = await WarmCachesAsync(7);
         listener.Endpoints.DaemonAnswersPerPass = answersPerPass;
-        listener.Budget = TimeSpan.FromMilliseconds(50);
 
         Lose(listener, invoices[..lost]);
         await listener.PollAsync(45);
@@ -150,7 +149,7 @@ public class ZanoStaggeredLossTests
     public async Task APaymentCutShortByTheBudgetGoesFirstInTheNextPass()
     {
         var invoices = LostPayments(3);
-        var listener = new PassListener(new FakeRpc { DaemonAnswersPerPass = 2 }, invoices) { Budget = TimeSpan.FromMilliseconds(50) };
+        var listener = new PassListener(new FakeRpc { DaemonAnswersPerPass = 2 }, invoices);
 
         await listener.PollAsync(2);
 
