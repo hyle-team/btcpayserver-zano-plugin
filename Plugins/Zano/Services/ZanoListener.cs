@@ -524,119 +524,128 @@ namespace BTCPayServer.Plugins.Zano.Services
                     var candidate = item.Candidate;
                     var recorded = item.Match.ExistingPayments.FirstOrDefault(payment =>
                         string.Equals(payment.Id, $"{candidate.TxHash}#{candidate.PaymentId}", StringComparison.OrdinalIgnoreCase));
+                    var settled = recorded?.Status == PaymentStatus.Settled ? recorded : null;
+                    var settledBlock = settled is null ? 0 : ctx.Handler.ParsePaymentDetails(settled.Details)?.BlockHeight ?? 0;
                     var kind = recorded?.Status switch
                     {
                         null => item.Match.Invoice.Status is InvoiceStatus.New or InvoiceStatus.Processing ? ZanoLookupKind.New : ZanoLookupKind.Late,
-                        PaymentStatus.Settled => ZanoLookupKind.Settled,
+                        // Not when the wallet has it in another block now, or in none.
+                        PaymentStatus.Settled when settledBlock == 0 || settledBlock == candidate.Height => ZanoLookupKind.Settled,
                         _ => ZanoLookupKind.Unsettled
                     };
-                    var settled = kind == ZanoLookupKind.Settled ? recorded : null;
-                    var settledBlock = settled is null ? 0 : ctx.Handler.ParsePaymentDetails(settled.Details)?.BlockHeight ?? 0;
-                    var key = DropDetectionKey(candidate.TxHash, candidate.PaymentId, candidate.AssetId);
-                    return new MatchedTransfer(ctx, candidate, item.Match, settled, settledBlock, new ZanoLookup($"{ctx.CryptoCode}#{key}", kind));
+                    return new MatchedTransfer(ctx, candidate, item.Match, settled, settledBlock, kind);
                 });
         }
 
-        // Prove each transfer's placement on the daemon's chain before new or existing
+        // Prove the placement of each transaction on the daemon's chain before its new or existing
         // payments advance, in the order of ZanoLookupQueue, until the time is up.
         private async Task ProcessTransfersAsync(
             string walletKey, List<MatchedTransfer> transfers, ZanoUnmatchedReceipts unmatched, bool? daemonFollowsWalletChain,
             ZanoLossEvidence evidence, DaemonAnswers answers, ZanoReconciliationStats stats, CancellationToken probeToken, CancellationToken cancellationToken)
         {
             var queue = _lookupQueues.GetOrAdd(walletKey, _ => new ZanoLookupQueue());
-            var byKey = transfers.ToDictionary(t => t.Lookup.Key, StringComparer.OrdinalIgnoreCase);
-            var byTransaction = transfers.ToLookup(t => t.Candidate.TxHash, StringComparer.OrdinalIgnoreCase);
-            var newestFirst = transfers.OrderByDescending(t => t.Candidate.Height > 0 ? t.Candidate.Height : long.MaxValue);
-            foreach (var lookup in queue.StartPass(newestFirst.Select(t => t.Lookup).ToList()))
+            var newestFirst = transfers.OrderByDescending(t => t.Candidate.Height > 0 ? t.Candidate.Height : long.MaxValue)
+                .GroupBy(t => t.Candidate.TxHash, StringComparer.OrdinalIgnoreCase).ToList();
+            var byTransaction = newestFirst.ToDictionary(t => t.Key, t => t.ToList(), StringComparer.OrdinalIgnoreCase);
+            foreach (var lookup in queue.StartPass(newestFirst.Select(t => new ZanoLookup(t.Key, t.Min(p => p.Kind))).ToList()))
             {
                 if (probeToken.IsCancellationRequested)
                     break;
 
-                var transfer = byKey[lookup.Key];
-                var (ctx, cand, matchingInvoice, settled, settledBlock, _) = transfer;
-                // One answer is enough for a transaction, if it covers the payment that needs the
+                // One answer is enough for all its payments, if it covers the one that needs the
                 // most confirmations.
-                var proof = await ProbeDaemonAsync(ctx.CryptoCode, cand.TxHash, null, answers, stats, probeToken, cancellationToken,
-                    height => byTransaction[cand.TxHash].Max(t => t.Target(height)));
-                if (proof.Exists is null && probeToken.IsCancellationRequested)
+                var payments = byTransaction[lookup.Key];
+                var proof = await ProbeDaemonAsync(payments[0].Ctx.CryptoCode, lookup.Key, null, answers, stats, probeToken, cancellationToken,
+                    height => payments.Max(p => p.Target(height)));
+                var answered = proof.Exists is not null || !probeToken.IsCancellationRequested;
+                foreach (var payment in answered ? payments : [])
+                {
+                    try
+                    {
+                        answered &= await ProcessTransferAsync(payment, proof, daemonFollowsWalletChain, evidence, answers, stats, probeToken, cancellationToken);
+                    }
+                    catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        // One payment that cannot be saved must not keep the others from their turn.
+                        _logger.LogError(ex, "Zano: saving the payment {Tx} to invoice {InvoiceId} failed; it is tried again on the next poll",
+                            payment.Candidate.TxHash, payment.Match.Invoice.Id);
+                    }
+                }
+                if (!answered)
                 {
                     queue.CutShort(lookup);
                     break;
                 }
-
-                // Before anything below can fail: the next pass must not start with the same one.
                 queue.TookTurn(lookup);
-
-                if (proof.ConfirmationsFor(transfer.Target) is not { } confirmations || proof.KeeperBlock is not { } keeperBlock)
-                    continue;
-
-                var blockHeight = Math.Max(0, keeperBlock);
-                var enough = GetStatus(new ZanoPaymentData
-                {
-                    BlockHeight = blockHeight,
-                    ConfirmationCount = confirmations,
-                    LockTime = cand.UnlockTime,
-                    InvoiceSettledConfirmationThreshold = matchingInvoice.ConfirmationThreshold
-                }, matchingInvoice.Invoice.SpeedPolicy);
-                var settledKey = settled is null ? null : WorkKey(ctx.CryptoCode, matchingInvoice.Invoice.Id, settled.Id);
-                if (settled != null && !enough)
-                {
-                    if (!await HasLostItsBlockAsync(ctx.CryptoCode, cand.TxHash, settledKey, settledBlock, cand.Height,
-                            daemonFollowsWalletChain, evidence, answers, stats, probeToken, cancellationToken))
-                        continue;
-                }
-                else
-                {
-                    if (settled != null)
-                        evidence.InBlock(settledKey);
-
-                    // Disagreement cannot create or advance a receipt.
-                    if (cand.Height > 0 && cand.Height != keeperBlock)
-                        continue;
-                }
-
-                // Debug only: this runs for every matched receipt on every poll and
-                // carries payment ids and transaction hashes.
-                _logger.LogDebug(
-                    "Zano CA candidate: cryptoCode={CryptoCode} div={Divisibility} pid={Pid} asset={AssetId} amount_atomic={Amount} txHash={Tx} h={Height}",
-                    ctx.CryptoCode, matchingInvoice.Prompt.Divisibility, cand.PaymentId, cand.AssetId, cand.Amount, cand.TxHash, cand.Height);
-
-                try
-                {
-                    // Saved right away: a payment that settles does not wait for the
-                    // lookups behind it.
-                    var updated = new List<(PaymentEntity Payment, InvoiceEntity invoice)>();
-                    await HandlePaymentData(
-                        ctx.CryptoCode,
-                        cand.Amount,
-                        cand.PaymentId,
-                        cand.TxHash,
-                        confirmations,
-                        blockHeight,
-                        cand.UnlockTime,
-                        cand.AssetId,
-                        matchingInvoice.Invoice,
-                        updated, cancellationToken);
-                    if (updated.Count > 0)
-                    {
-                        await UpdatePaymentsAsync(updated.Select(t => t.Payment).ToList());
-                        _eventAggregator.Publish(new InvoiceNeedUpdateEvent(matchingInvoice.Invoice.Id));
-                    }
-                }
-                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
-                {
-                    // One payment that cannot be saved must not keep the others from their turn.
-                    _logger.LogError(ex, "Zano: saving the payment {Tx} to invoice {InvoiceId} failed; it is tried again on the next poll",
-                        cand.TxHash, matchingInvoice.Invoice.Id);
-                }
             }
 
             // A receipt counts as tried once it joins a pass. These had no turn in it.
-            foreach (var lookup in queue.Waiting)
+            foreach (var payment in queue.Waiting.SelectMany(lookup => byTransaction[lookup.Key]))
             {
-                var cand = byKey[lookup.Key].Candidate;
-                unmatched.NotReached($"{cand.TxHash}#{cand.PaymentId}");
+                unmatched.NotReached($"{payment.Candidate.TxHash}#{payment.Candidate.PaymentId}");
             }
+        }
+
+        // False when the time ran out before the daemon had said enough.
+        private async Task<bool> ProcessTransferAsync(
+            MatchedTransfer transfer, DaemonProbeResult proof, bool? daemonFollowsWalletChain, ZanoLossEvidence evidence, DaemonAnswers answers,
+            ZanoReconciliationStats stats, CancellationToken probeToken, CancellationToken cancellationToken)
+        {
+            var (ctx, cand, matchingInvoice, settled, settledBlock, _) = transfer;
+            if (proof.ConfirmationsFor(transfer.Target) is not { } confirmations || proof.KeeperBlock is not { } keeperBlock)
+                return true;
+
+            var blockHeight = Math.Max(0, keeperBlock);
+            var enough = GetStatus(new ZanoPaymentData
+            {
+                BlockHeight = blockHeight,
+                ConfirmationCount = confirmations,
+                LockTime = cand.UnlockTime,
+                InvoiceSettledConfirmationThreshold = matchingInvoice.ConfirmationThreshold
+            }, matchingInvoice.Invoice.SpeedPolicy);
+            var settledKey = settled is null ? null : WorkKey(ctx.CryptoCode, matchingInvoice.Invoice.Id, settled.Id);
+            if (settled != null && !enough)
+            {
+                var lost = await HasLostItsBlockAsync(ctx.CryptoCode, cand.TxHash, settledKey, settledBlock, cand.Height,
+                    daemonFollowsWalletChain, evidence, answers, stats, probeToken, cancellationToken);
+                if (lost is not true)
+                    return lost.HasValue;
+            }
+            else
+            {
+                if (settled != null)
+                    evidence.InBlock(settledKey);
+
+                // Disagreement cannot create or advance a receipt.
+                if (cand.Height > 0 && cand.Height != keeperBlock)
+                    return true;
+            }
+
+            // Debug only: this runs for every matched receipt on every poll and
+            // carries payment ids and transaction hashes.
+            _logger.LogDebug(
+                "Zano CA candidate: cryptoCode={CryptoCode} div={Divisibility} pid={Pid} asset={AssetId} amount_atomic={Amount} txHash={Tx} h={Height}",
+                ctx.CryptoCode, matchingInvoice.Prompt.Divisibility, cand.PaymentId, cand.AssetId, cand.Amount, cand.TxHash, cand.Height);
+
+            // Saved right away: a payment that settles does not wait for the lookups behind it.
+            var updated = new List<(PaymentEntity Payment, InvoiceEntity invoice)>();
+            await HandlePaymentData(
+                ctx.CryptoCode,
+                cand.Amount,
+                cand.PaymentId,
+                cand.TxHash,
+                confirmations,
+                blockHeight,
+                cand.UnlockTime,
+                cand.AssetId,
+                matchingInvoice.Invoice,
+                updated, cancellationToken);
+            if (updated.Count > 0)
+            {
+                await UpdatePaymentsAsync(updated.Select(t => t.Payment).ToList());
+                _eventAggregator.Publish(new InvoiceNeedUpdateEvent(matchingInvoice.Invoice.Id));
+            }
+            return true;
         }
 
         // Whether a settled payment that has too few confirmations on the daemon loses them.
@@ -648,7 +657,8 @@ namespace BTCPayServer.Plugins.Zano.Services
         // A payment that is mined again and has enough confirmations before that stays settled.
         // A check without an answer, or on a daemon without a block at that height, does not
         // count and does not end the row. In memory only: a restart begins again.
-        private async Task<bool> HasLostItsBlockAsync(
+        // Null when the time ran out before the answer.
+        private async Task<bool?> HasLostItsBlockAsync(
             string cryptoCode, string transactionId, string key, long settledBlock, long walletHeight,
             bool? daemonFollowsWalletChain, ZanoLossEvidence evidence, DaemonAnswers answers, ZanoReconciliationStats stats,
             CancellationToken probeToken, CancellationToken cancellationToken)
@@ -682,11 +692,12 @@ namespace BTCPayServer.Plugins.Zano.Services
                 if (transactions is null)
                 {
                     stats.Inconclusive++;
+                    if (probeToken.IsCancellationRequested)
+                    {
+                        return null;
+                    }
                 }
-                if (!probeToken.IsCancellationRequested)
-                {
-                    answers.Blocks[settledBlock] = transactions;
-                }
+                answers.Blocks[settledBlock] = transactions;
             }
             if (transactions is null)
             {
@@ -2528,7 +2539,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                 HashSet<string> AllPaymentIds) Match,
             PaymentEntity Settled,
             long SettledBlock,
-            ZanoLookup Lookup)
+            ZanoLookupKind Kind)
         {
             public long Target(long height) => ProofTarget(Match.Invoice.SpeedPolicy, Match.ConfirmationThreshold, Candidate.UnlockTime, height);
         }

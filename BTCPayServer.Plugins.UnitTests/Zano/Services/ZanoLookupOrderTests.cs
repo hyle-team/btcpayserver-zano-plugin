@@ -117,6 +117,112 @@ public class ZanoLookupOrderTests
         Assert.True(listener.Recorded.Count >= 30 * LookupsPerPass * 2 / 3, $"{listener.Recorded.Count} recorded");
     }
 
+    // More payments come in than the daemon can answer for, and two others wait: one that was
+    // paid late, and one for its confirmations.
+    [Fact]
+    public async Task LateAndUnsettledPaymentsGetTheirTurnWhileNewOnesKeepComing()
+    {
+        var listener = SlowDaemon([.. Settled(1, 15), .. Unsettled(20, 1)]);
+        Miss(listener, 30);
+        var next = 100;
+
+        await RunAsync(listener, passes: 5, () =>
+        {
+            for (var i = 0; i < 10; i++)
+            {
+                Pay(listener, next++, InvoiceStatus.New);
+            }
+        });
+
+        AssertStatus(PaymentStatus.Settled, listener.Scanned.Single(i => i.Id == "invoice-20"));
+        Assert.Contains(listener.Recorded, p => p.Id.StartsWith(Tx(30), StringComparison.Ordinal));
+    }
+
+    // One transaction pays ten open invoices, or ten that are settled. That is one lookup, so the
+    // others wait for one.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ATransactionHasOneTurnHoweverManyInvoicesItPays(bool settled)
+    {
+        var listener = SlowDaemon(settled ? Settled(1, 10) : []);
+        var many = Enumerable.Range(1, 10).Select(n => Invoice(n, settled ? InvoiceStatus.Settled : InvoiceStatus.New, settled ? PaymentStatus.Settled : null)).ToArray();
+        foreach (var invoice in many.Where(_ => settled))
+        {
+            SetDetail(invoice, "transactionId", Tx(1));
+            invoice.Payment().Id = $"{Tx(1)}#{Details(invoice).PaymentId}";
+        }
+        listener.Scanned = many;
+        listener.Endpoints.WalletReceipts.Clear();
+        listener.Endpoints.WalletReceipts.Add(new()
+        {
+            TxHash = Tx(1),
+            Height = AnchorHeight,
+            SubtransfersByPid = many.Select((_, i) => Receipt(i + 1).SubtransfersByPid.Single()).ToList()
+        });
+        for (var n = 21; n <= 24; n++)
+        {
+            Pay(listener, n, InvoiceStatus.New);
+        }
+
+        await listener.PollAsync(1);
+
+        Assert.Equal(settled ? [Tx(21), Tx(22), Tx(23), Tx(1), Tx(24)] : [Tx(1), Tx(21), Tx(22), Tx(23), Tx(24)], listener.Endpoints.PassLookups);
+        Assert.Equal(settled ? 4 : 14, listener.Recorded.Count);
+    }
+
+    // It has paid an invoice before that has settled, and now pays an open one as well.
+    [Fact]
+    public async Task ATransactionIsAsUrgentAsItsMostUrgentPayment()
+    {
+        var listener = SlowDaemon([.. Settled(1, 1), .. Unsettled(20, 3)]);
+        listener.Scanned = [.. listener.Scanned, Invoice(2, InvoiceStatus.New, null)];
+        var transaction = listener.Endpoints.WalletReceipts[0];
+        transaction.SubtransfersByPid = [.. transaction.SubtransfersByPid, .. Receipt(2).SubtransfersByPid];
+
+        await listener.PollAsync(1);
+
+        Assert.Equal(Tx(1), listener.Endpoints.PassLookups[0]);
+        Assert.Equal($"{Tx(1)}#{Pid(2)}", Assert.Single(listener.Recorded).Id);
+    }
+
+    // The re-checks of 40 settled payments take eight passes. One that is no longer in its block
+    // does not wait for them.
+    [Fact]
+    public async Task APaymentThatLostItsBlockIsCheckedInEveryPass()
+    {
+        var listener = SlowDaemon(Settled(1, 40));
+        await listener.PollAsync(1);
+
+        listener.Endpoints.WalletLostBlockOf.Add(Tx(30));
+        listener.Endpoints.DaemonHeights[Tx(30)] = 0;
+        await listener.PollAsync(5);
+
+        AssertStatus(PaymentStatus.Processing, listener.Scanned[29]);
+        Assert.Single(listener.Sent);
+    }
+
+    // The daemon is asked for the transaction and then for the block. The time runs out between
+    // the two answers.
+    [Fact]
+    public async Task ALookupCutShortAtTheReplacedBlockGoesFirstToo()
+    {
+        var listener = SlowDaemon([.. Settled(1, 6), .. Unsettled(20, 8)]);
+        await listener.PollAsync(1);
+        SetDetail(listener.Scanned[2], "blockHeight", AnchorHeight - 3);
+        listener.Endpoints.WalletReceipts.Single(r => r.TxHash == Tx(3)).Height = 0;
+        listener.Endpoints.DaemonHangsOnceOn.Add($"block {AnchorHeight - 3}");
+        while (listener.Endpoints.DaemonHangsOnceOn.Count > 0)
+        {
+            await listener.PollAsync(1);
+        }
+        Assert.Equal(Tx(3), listener.Endpoints.PassLookups[^1]);
+
+        await listener.PollAsync(1);
+
+        Assert.Equal(Tx(3), listener.Endpoints.PassLookups[0]);
+    }
+
     [Fact]
     public async Task SettledPaymentsAreCheckedInEveryPassBesideOnesTheDaemonCannotProve()
     {

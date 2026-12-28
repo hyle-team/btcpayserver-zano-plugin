@@ -127,6 +127,59 @@ public class ZanoLookupQueueTests
         Assert.Equal(rechecked.Take(rechecked.Count - count), rechecked.Skip(count));
     }
 
+    // More new payments arrive than a pass can look up, for as long as it takes. There are
+    // enough of the others for some of them to wait at any time.
+    [Fact]
+    public void LateAndUnsettledPaymentsKeepTheirShareWhileNewOnesKeepComing()
+    {
+        var tracked = Lookups(5).Where(l => l.Kind != ZanoLookupKind.New).ToArray();
+        for (var turnsPerPass = 1; turnsPerPass <= 12; turnsPerPass++)
+        {
+            var queue = new ZanoLookupQueue();
+            var pending = new List<ZanoLookup>();
+            var turns = new List<ZanoLookup>();
+            for (var pass = 0; turns.Count < 1000; pass++)
+            {
+                pending.InsertRange(0, Enumerable.Range(0, turnsPerPass + 1).Select(n => new ZanoLookup($"arrived{pass}-{n}", ZanoLookupKind.New)));
+                var answered = Pass(queue, [.. pending, .. tracked], turnsPerPass);
+                pending.RemoveAll(answered.Contains);
+                turns.AddRange(answered);
+            }
+
+            Assert.Equal(3, LongestWait(turns, l => l.Kind == ZanoLookupKind.Settled));
+            // One more when a settled payment is due at the same time.
+            Assert.InRange(LongestWait(turns, l => l.Kind is ZanoLookupKind.Late or ZanoLookupKind.Unsettled), 7, 8);
+            Assert.True(turns.Count(l => l.Kind == ZanoLookupKind.New) > turns.Count / 2, $"{turnsPerPass} per pass");
+            Assert.All(tracked, l => Assert.True(turns.Count(t => t == l) >= 5, $"{turnsPerPass} per pass, {l.Key}: {turns.Count(t => t == l)}"));
+        }
+
+        static int LongestWait(List<ZanoLookup> turns, Func<ZanoLookup, bool> of)
+        {
+            var (longest, waiting) = (0, 0);
+            foreach (var lookup in turns)
+            {
+                waiting = of(lookup) ? 0 : waiting + 1;
+                longest = Math.Max(longest, waiting);
+            }
+            return longest;
+        }
+    }
+
+    // Nothing is saved up for the others while none of them waits.
+    [Fact]
+    public void ALookupIsOnlyDueAfterItWaited()
+    {
+        var queue = new ZanoLookupQueue();
+        for (var pass = 0; pass < 20; pass++)
+        {
+            Pass(queue, [new ZanoLookup($"arrived{pass}", ZanoLookupKind.New)], 12);
+        }
+        ZanoLookup[] waiting = [new("late", ZanoLookupKind.Late), new("settled", ZanoLookupKind.Settled)];
+        var arrived = new ZanoLookup("arrived", ZanoLookupKind.New);
+
+        Assert.Equal([arrived, .. waiting], queue.StartPass([.. waiting, arrived]));
+    }
+
     // However many payments are tracked, and whatever the passes before had time for.
     [Fact]
     public void ANewPaymentGoesAheadOfAllButTheLookupsThatAreDue()

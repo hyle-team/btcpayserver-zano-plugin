@@ -350,7 +350,8 @@ internal static class ZanoPassFixture
             }
         }
 
-        // The next question about these hangs until the time of that step is over.
+        // The next question about these transactions, or "block" and a height, hangs until the
+        // time of that step is over.
         public HashSet<string> DaemonHangsOnceOn { get; } = [];
         public HashSet<string> WalletStillLists { get; } = [];
         public string? AddressError { get; set; }
@@ -408,8 +409,8 @@ internal static class ZanoPassFixture
                         : new { error = new { code = -14, message = "tx is not found" } };
                     break;
                 case "get_blocks_details":
-                    SpendTime(false, cancellationToken);
                     var start = parameters.Value<long>("height_start");
+                    SpendTime(DaemonHangsOnceOn.Remove($"block {start}"), cancellationToken);
                     body = new
                     {
                         result = new
