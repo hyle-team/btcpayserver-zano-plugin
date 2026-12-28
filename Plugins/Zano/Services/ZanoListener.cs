@@ -986,7 +986,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                     if (added.Count > 0)
                     {
                         _logger.LogCritical(
-                            "Zano reconciliation: {Count} settled payments look lost and are now on hold, because more than {Limit} went missing within {Minutes} minutes. They stay settled. Check that BTCPAY_ZANO_DAEMON_URI and BTCPAY_ZANO_WALLET_DAEMON_URI point at healthy nodes on the same chain. If the loss is real, tell the stores:{Payments}",
+                            "Zano reconciliation: {Count} settled payments look lost and are now on hold, because more than {Limit} went missing within {Minutes} minutes. They stay settled. Check that the daemon at BTCPAY_ZANO_DAEMON_URI and the wallet at BTCPAY_ZANO_WALLET_DAEMON_URI are healthy and on the same chain. The stores were not notified. If the loss is real, tell them:{Payments}",
                             added.Count, LossLimit, (int)LossWindow.TotalMinutes,
                             string.Concat(added.Select(p => FormattableString.Invariant(
                                 $"\n  invoice {p.Invoice.Id}, store {p.Invoice.StoreId}, {p.Payment.Value} {p.Payment.Currency}, tx {p.Details.TransactionId}"))));

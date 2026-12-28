@@ -33,7 +33,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                     $"More than {ZanoListener.LossLimit} went missing within an hour, which usually means a faulty or wrong node, so {(one ? "it stays" : "they stay")} settled. " +
                     "Check that the daemon and the wallet are healthy and on the same chain. " +
                     $"{(n.InvoiceCount == 1 ? "Invoice" : "Invoices")}: {string.Join(", ", n.InvoiceIds)}{(more > 0 ? $" and {more} more" : "")}. " +
-                    "The server log lists each payment with its store, amount and transaction.";
+                    "The stores were not notified. If the loss is real, tell them: the server log lists each payment with its store, amount and transaction.";
             }
         }
 

@@ -301,6 +301,8 @@ public class ZanoLossHoldTests
         Assert.Equal(invoices.Select(i => i.Id), alert.InvoiceIds.Order());
         var line = Assert.Single(logger.Entries, e => e.Level == LogLevel.Critical).Message;
         Assert.All(invoices, i => Assert.Contains($"invoice {i.Id}, store {i.StoreId}, 1 ZANO, tx {TxOf(i)}", line));
+        Assert.Contains("the wallet at BTCPAY_ZANO_WALLET_DAEMON_URI", line);
+        Assert.Contains("The stores were not notified.", line);
 
         // An unchanged list is no news, however long it stays and whoever asks.
         if (restart)
@@ -482,6 +484,7 @@ public class ZanoLossHoldTests
         Assert.StartsWith(count, vm.Body);
         Assert.Contains(reason, vm.Body);
         Assert.Contains(list, vm.Body);
+        Assert.Contains("The stores were not notified. If the loss is real, tell them", vm.Body);
         Assert.Equal("zano-reconciliation-held", vm.Type);
         Assert.Null(vm.ActionLink);
     }
