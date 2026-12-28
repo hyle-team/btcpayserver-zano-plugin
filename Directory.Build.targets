@@ -1,7 +1,9 @@
 <Project>
-  <PropertyGroup>
+  <!-- A known security hole in a package that the plugin names stops the build. Notices about BTCPay Server's packages stay
+       warnings: the plugin does not ship them, and any new notice would block the next release. -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'BTCPayServer.Plugins.Zano'">
     <NuGetAudit>true</NuGetAudit>
-    <NuGetAuditMode>all</NuGetAuditMode>
+    <NuGetAuditMode>direct</NuGetAuditMode>
     <WarningsAsErrors>$(WarningsAsErrors);NU1901;NU1902;NU1903;NU1904</WarningsAsErrors>
   </PropertyGroup>
 
