@@ -1534,6 +1534,20 @@ public class ZanoWalletConfirmationTests
         }
     }
 
+    // The check for lost payments needs the height of the wallet too.
+    [Fact]
+    public async Task TheHeightOfTheWalletIsAskedOncePerPoll()
+    {
+        var invoice = InAYoungBlock(1);
+        var listener = new PassListener(new FakeRpc(), [invoice]);
+        for (var poll = 1; poll <= 3; poll++)
+        {
+            listener.Endpoints.Calls.Clear();
+            await listener.PollAsync(1);
+            Assert.Equal((poll, 1), (Details(invoice).MissingPollCount, listener.Endpoints.Calls["get_wallet_info"]));
+        }
+    }
+
     [Fact]
     public async Task TheWalletIsNotAskedOnceEverythingIsSettledAndDeep()
     {
