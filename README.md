@@ -37,8 +37,8 @@ TICKER|asset_id|decimals|DisplayName|rate_mode|rate_param
 - **`decimals`** — atomic-unit divisibility (integer, 0–18).
 - **`DisplayName`** *(optional)* — shown in the store wallet nav and checkout. Falls back to the ticker.
 - **`rate_mode`** *(optional)* — how BTCPay converts invoice currency → asset amount. One of:
-  - `none` *(default)* — no automatic rate; configure manually in BTCPay's rate rules.
-  - `pegged_usd` — `<CODE>_X = USD_X` (1:1 USD stablecoin).
+  - `none` *(default for every asset except fUSD)* — no automatic rate; configure manually in BTCPay's rate rules.
+  - `pegged_usd` *(default for fUSD, which is recognised by its asset ID)* — one unit is always worth one US dollar.
   - `fixed_usd` — fixed price in USD (`rate_param` = USD price, e.g. `0.50`).
   - `coingecko` — *(accepted but currently a no-op)* BTCPay no longer bundles CoinGecko. This compatibility mode records the coin id but emits no default rule. Merchants must configure a supported rate source in BTCPay's UI.
 - **`rate_param`** *(required for `fixed_usd` and `coingecko`)* — see above.
@@ -53,6 +53,12 @@ Registers two extra payment methods in addition to native ZANO:
 
 - `ZANOUSDZ` — "USD Zano", 6 decimals, pegged 1:1 to USD.
 - `ZANOBTCZ` — "Wrapped BTC", 12 decimals. Configure a supported rate source for it in BTCPay's UI.
+
+Freedom Dollar (fUSD) on the main network, to copy:
+
+```
+BTCPAY_ZANO_EXTRA_ASSETS=FUSD|86143388bd056a8f0bab669f78f14873fac8e2dd8d57898cdb725a2d5e2e4f8f|4|Freedom Dollar
+```
 
 Each extra asset appears under **Store Settings > Zano** with its own enable/disable toggle and confirmation-threshold setting. The checkout badge shows the asset ticker, and the payment URI includes `&asset_id=…` so customer wallets can pre-select the correct asset.
 

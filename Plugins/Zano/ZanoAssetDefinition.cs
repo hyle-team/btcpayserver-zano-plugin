@@ -162,7 +162,8 @@ public class ZanoAssetDefinition
         }
 
         var displayName = parts.Length >= 4 && !string.IsNullOrWhiteSpace(parts[3]) ? parts[3] : ticker;
-        var rateMode = ZanoAssetRateMode.None;
+        // Without a mode in the list, only fUSD has a price. It counts by its asset ID, because anybody can call an asset FUSD.
+        var rateMode = assetId is ZanoAssets.FusdAssetId or ZanoAssets.FusdTestnetAssetId ? ZanoAssetRateMode.PeggedUsd : ZanoAssetRateMode.None;
         string rateParam = null;
 
         if (parts.Length >= 5 && !string.IsNullOrWhiteSpace(parts[4]))

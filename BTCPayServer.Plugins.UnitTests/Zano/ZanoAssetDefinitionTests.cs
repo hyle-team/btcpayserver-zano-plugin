@@ -110,6 +110,50 @@ namespace BTCPayServer.Plugins.UnitTests.Zano
         }
 
         [Trait("Category", "Unit")]
+        [Theory]
+        [InlineData("FUSD|" + ZanoAssets.FusdAssetId + "|4")]
+        [InlineData("FUSD|" + ZanoAssets.FusdTestnetAssetId + "|4")]
+        [InlineData("FUSD|" + ZanoAssets.FusdAssetId + "|4|Freedom Dollar")]
+        [InlineData("FUSD|" + ZanoAssets.FusdAssetId + "|4|Freedom Dollar|")]
+        [InlineData("FUSD|" + ZanoAssets.FusdAssetId + "|4|| |")]
+        [InlineData("DOLLAR|" + ZanoAssets.FusdAssetId + "|4|Something else")]
+        [InlineData("FUSD|86143388BD056A8F0BAB669F78F14873FAC8E2DD8D57898CDB725A2D5E2E4F8F|4")]
+        public void Fusd_WithoutMode_IsPeggedUsd(string raw)
+        {
+            var a = Assert.Single(ZanoAssetDefinition.ParseExtraAssets(raw));
+            Assert.Equal(ZanoAssetRateMode.PeggedUsd, a.RateMode);
+            Assert.NotEmpty(a.BuildDefaultRateRules(["ZANO"]));
+        }
+
+        [Trait("Category", "Unit")]
+        [Theory]
+        [InlineData("none", ZanoAssetRateMode.None)]
+        [InlineData("None", ZanoAssetRateMode.None)]
+        [InlineData("fixed_usd|0.98", ZanoAssetRateMode.FixedUsd)]
+        [InlineData("coingecko|freedom-dollar", ZanoAssetRateMode.CoinGecko)]
+        public void Fusd_ModeInTheList_Wins(string mode, ZanoAssetRateMode expected)
+        {
+            foreach (var assetId in new[] { ZanoAssets.FusdAssetId, ZanoAssets.FusdTestnetAssetId })
+            {
+                var a = Assert.Single(ZanoAssetDefinition.ParseExtraAssets($"FUSD|{assetId}|4|Freedom Dollar|{mode}"));
+                Assert.Equal(expected, a.RateMode);
+            }
+        }
+
+        [Trait("Category", "Unit")]
+        [Theory]
+        [InlineData("BTCX|040a180aca4194a158c17945dd115db42086f6f074c1f77838621a4927fffa91|8|Wrapped Bitcoin")]
+        [InlineData("BTCX|0b9c29a40c41c4d7b380b8784dd9b98e9a0b3777c9a24f24c3420aacda6cdf22|8|Wrapped Bitcoin|")]
+        [InlineData("FUSD|" + ValidAssetId + "|4")]
+        [InlineData("FUSD|" + ValidAssetId + "|4|Freedom Dollar|")]
+        public void EveryOtherAsset_WithoutMode_HasNoPrice(string raw)
+        {
+            var a = Assert.Single(ZanoAssetDefinition.ParseExtraAssets(raw));
+            Assert.Equal(ZanoAssetRateMode.None, a.RateMode);
+            Assert.Empty(a.BuildDefaultRateRules(["ZANO"]));
+        }
+
+        [Trait("Category", "Unit")]
         [Fact]
         public void RateMode_PeggedUsd_Parsed()
         {

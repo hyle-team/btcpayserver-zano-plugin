@@ -184,6 +184,21 @@ public class ZanoRateRulesTests
     }
 
     [Fact]
+    public async Task OfTheAssetsWithoutAModeOnlyFusdIsWorthADollar()
+    {
+        var bitcoinId = "040a180aca4194a158c17945dd115db42086f6f074c1f77838621a4927fffa91";
+        var rules = new ZanoRateRulesTests($"FUSD|{ZanoAssets.FusdAssetId}|4;BTCX|{bitcoinId}|8|Wrapped Bitcoin;FAKE|{PeggedId}|4|FUSD").WithRecommendedSources();
+        foreach (var currency in rules.Recommended.Keys)
+        {
+            Assert.Equal((currency, Expect(1m, currency)), (currency, await rules.PriceAsync($"ZANOFUSD_{currency}")));
+            Assert.Null(await rules.PriceAsync($"ZANOBTCX_{currency}"));
+            Assert.Null(await rules.PriceAsync($"ZANOFAKE_{currency}"));
+        }
+        Assert.Null(await rules.PriceAsync("ZANOBTCX_ZANO"));
+        Assert.Null(await rules.PriceAsync("ZANOBTCX_ZANOFUSD"));
+    }
+
+    [Fact]
     public async Task AStoreWithItsOwnScriptKeepsCoinPaprika()
     {
         WithRecommendedSources();
