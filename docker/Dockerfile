@@ -32,7 +32,9 @@ RUN mkdir -p /data /wallet
 
 VOLUME ["/data", "/wallet"]
 
-EXPOSE 11211 11212
+# No EXPOSE: "docker run -P" would publish the RPC ports of the node and the wallet on every network interface of the host.
+# Containers in the same Docker network reach them without it.
 
 ENTRYPOINT ["zanod"]
+# 0.0.0.0 is for a private Docker network. With "--network host" it would open the node's RPC to other machines: use 127.0.0.1 there.
 CMD ["--rpc-bind-ip=0.0.0.0", "--rpc-bind-port=11211", "--data-dir=/data"]
