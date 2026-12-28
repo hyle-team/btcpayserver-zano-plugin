@@ -4,8 +4,10 @@ using BTCPayServer.Payments;
 using BTCPayServer.Plugins.Zano.Configuration;
 using BTCPayServer.Plugins.Zano.Payments;
 using BTCPayServer.Plugins.Zano.Services;
+using BTCPayServer.Services;
 using BTCPayServer.Services.Invoices;
 using BTCPayServer.Services.Notifications;
+using BTCPayServer.Services.Stores;
 using BTCPayServer.Tests;
 
 using Microsoft.Extensions.DependencyInjection;
@@ -73,6 +75,71 @@ public class ZanoStoreApprovalUpgradeTests(ITestOutputHelper helper) : ZanoInteg
 
         await StartAgainAsync(s);
         Assert.Equal(2, (await NotificationsAsync(s, admin)).Count);
+    }
+
+    [Fact]
+    public async Task AStoreThatAServerAdminCanChangeKeepsZano()
+    {
+        await using var s = CreateServerTester(newDb: true);
+        await s.StartAsync();
+        var admin = await CreateUserAsync(s, isAdmin: true);
+        var disabledAdmin = await CreateUserAsync(s, isAdmin: true);
+        await s.PayTester.GetService<UserService>().SetDisabled(disabledAdmin, true);
+        var owner = await CreateUserAsync(s, isAdmin: false);
+        var access = s.PayTester.GetService<ZanoStoreWalletAccess>();
+
+        var zano = await CreateStoreAsync(s, admin, "ZANO of an admin", "ZANO");
+        var asset = await CreateStoreAsync(s, admin, "Asset of an admin", "ZANOQAASSET");
+        var second = await CreateStoreAsync(s, owner, "Admin is the second owner", "ZANO");
+        await s.PayTester.StoreRepository.AddStoreUser(second.Id, admin, StoreRoleId.Owner);
+        var guest = await CreateStoreAsync(s, owner, "Admin is a guest", "ZANO");
+        await s.PayTester.StoreRepository.AddStoreUser(guest.Id, admin, StoreRoleId.Guest);
+        var disabled = await CreateStoreAsync(s, disabledAdmin, "Admin is disabled", "ZANO");
+        var refused = await CreateStoreAsync(s, admin, "Approval taken away", "ZANO");
+        await access.SetApprovalAsync(refused.Id, false);
+        var off = await CreateStoreAsync(s, admin, "Switched off", "ZANO");
+        await SwitchOffAsync(s, off);
+        var never = await CreateStoreAsync(s, admin, "Never offered it");
+
+        await ForgetUpgradeAsync(s);
+        await StartAgainAsync(s);
+
+        foreach (var store in new[] { zano, asset, second })
+        {
+            Assert.True(await access.GetDecisionAsync(store.Id), store.StoreName);
+        }
+        Assert.False(await access.GetDecisionAsync(refused.Id));
+        foreach (var store in new[] { guest, disabled, off, never })
+        {
+            Assert.True(await access.GetDecisionAsync(store.Id) is null, store.StoreName);
+        }
+        Assert.Equal(new[] { disabled.Id, guest.Id }.Order(), (await NotificationsAsync(s, admin)).Select(n => n.StoreId).Order());
+
+        // It happens once. A store that comes later needs the click of an admin.
+        var later = await CreateStoreAsync(s, admin, "Later", "ZANO");
+        await StartAgainAsync(s);
+        Assert.Null(await access.GetDecisionAsync(later.Id));
+    }
+
+    [Fact]
+    public async Task AnErrorHalfwayIsMadeUpForAtTheNextStart()
+    {
+        await using var s = CreateServerTester(newDb: true);
+        await s.StartAsync();
+        var admin = await CreateUserAsync(s, isAdmin: true);
+        var owner = await CreateUserAsync(s, isAdmin: false);
+        var stores = new[] { await CreateStoreAsync(s, admin, "First", "ZANO"), await CreateStoreAsync(s, admin, "Second", "ZANO") };
+        await CreateStoreAsync(s, owner, "Waiting", "ZANO");
+        var access = s.PayTester.GetService<ZanoStoreWalletAccess>();
+        await ForgetUpgradeAsync(s);
+
+        await StartWithAsync(s, FailingSettings(s, writes: 1));
+        Assert.Single(await Task.WhenAll(stores.Select(store => access.IsApprovedAsync(store.Id))), approved => approved);
+        Assert.Empty(await NotificationsAsync(s, admin));
+
+        await StartAgainAsync(s);
+        Assert.DoesNotContain(false, await Task.WhenAll(stores.Select(store => access.IsApprovedAsync(store.Id))));
+        Assert.Single(await NotificationsAsync(s, admin));
     }
 
     // What BTCPay Server does with every startup task before it takes requests.
