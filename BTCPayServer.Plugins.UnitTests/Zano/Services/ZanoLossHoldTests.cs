@@ -469,7 +469,7 @@ public class ZanoLossHoldTests
     [Theory]
     [InlineData(1, 1, "1 settled Zano payment is missing from the daemon and the wallet.", "so it stays settled.", "Invoice: i1. The")]
     [InlineData(4, 3, "4 settled Zano payments are missing from the daemon and the wallet.", "so they stay settled.", "Invoices: i1, i2, i3. The")]
-    [InlineData(12, 12, "12 settled Zano payments are", "More than 3 went missing within an hour", "Invoices: i1, i2, i3, i4, i5, i6, i7, i8, i9, i10 and 2 more. The")]
+    [InlineData(12, 12, "12 settled Zano payments are", "More than 3 transactions went missing within an hour", "Invoices: i1, i2, i3, i4, i5, i6, i7, i8, i9, i10 and 2 more. The")]
     public void TheAlertNamesTheInvoicesAndLinksNowhere(int payments, int invoices, string count, string reason, string list)
     {
         var vm = new NotificationViewModel();

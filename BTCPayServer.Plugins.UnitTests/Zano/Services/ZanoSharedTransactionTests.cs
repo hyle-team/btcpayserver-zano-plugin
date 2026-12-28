@@ -2,6 +2,7 @@ using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
 using BTCPayServer.Payments;
 using BTCPayServer.Plugins.Zano.RPC.Models;
+using BTCPayServer.Plugins.Zano.Services;
 using BTCPayServer.Services.Invoices;
 
 using Xunit;
@@ -85,8 +86,87 @@ public class ZanoSharedTransactionTests
         Assert.Equal(5, listener.Endpoints.DaemonLookups[Tx(1)]);
         // The block it was in, and whether the wallet has read that far.
         Assert.Equal((5, 5), (listener.Endpoints.Calls["get_blocks_details"], listener.Endpoints.Calls["get_wallet_info"]));
-        Assert.Equal(gone, listener.Scanned.All(i => Details(i).HeldAt.HasValue));
-        AssertStatus(gone ? PaymentStatus.Settled : PaymentStatus.Processing, listener.Scanned);
+        AssertStatus(gone ? PaymentStatus.Unaccounted : PaymentStatus.Processing, listener.Scanned);
+    }
+
+    // It is one loss, although 30 payments are gone with it. The limit is there for a faulty node,
+    // and the payer decides how many invoices a transaction pays.
+    [Fact]
+    public async Task ALostTransactionCountsOnce()
+    {
+        var listener = Listener(InvoiceStatus.Settled, PaymentStatus.Settled);
+        var shared = listener.Scanned;
+        var others = Enumerable.Range(101, ZanoListener.LossLimit).Select(n => Invoice(n, InvoiceStatus.Settled, PaymentStatus.Settled)).ToArray();
+        listener.Scanned = [.. shared, .. others];
+        listener.Endpoints.WalletReceipts.AddRange(others.Select((_, i) => Receipt(101 + i)));
+        await listener.PollAsync(1);
+
+        await LoseAsync(Tx(1));
+        AssertStatus(PaymentStatus.Unaccounted, shared);
+        await LoseAsync([.. others[1..].Select(TxOf)]);
+        AssertStatus(PaymentStatus.Unaccounted, others[1..]);
+
+        // The fourth within the hour.
+        await LoseAsync(TxOf(others[0]));
+        AssertStatus(PaymentStatus.Settled, others[0]);
+        Assert.NotNull(Details(others[0]).HeldAt);
+
+        async Task LoseAsync(params string[] transactions)
+        {
+            listener.Endpoints.WalletLostBlockOf.UnionWith(transactions);
+            listener.Endpoints.DaemonLacks.UnionWith(transactions);
+            // An answer that a transaction exists is kept for 5 minutes.
+            await listener.PollAsync(28);
+        }
+    }
+
+    [Fact]
+    public async Task ItsPaymentsNeedNotHaveMissedTheSameChecks()
+    {
+        var listener = Listener(InvoiceStatus.Settled, PaymentStatus.Settled);
+        listener.Endpoints.WalletReceipts.Clear();
+        foreach (var invoice in listener.Scanned)
+        {
+            SetDetail(invoice, "missingPollCount", invoice == listener.Scanned[0] ? 4 : 3);
+        }
+
+        await listener.PollAsync(1);
+        AssertStatus(PaymentStatus.Unaccounted, listener.Scanned[0]);
+        AssertStatus(PaymentStatus.Settled, listener.Scanned[1..]);
+        await listener.PollAsync(1);
+        AssertStatus(PaymentStatus.Unaccounted, listener.Scanned);
+    }
+
+    // The other 30 payments are not checked again before the loss is marked: the daemon has not
+    // reached their block. They could be lost as well, but that would be one more transaction.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ATransactionThatCouldBeLostCountsOnce(bool withOneOfItsPayments)
+    {
+        var listener = Listener(InvoiceStatus.Settled, PaymentStatus.Settled);
+        foreach (var invoice in listener.Scanned)
+        {
+            SetDetail(invoice, "blockHeight", WalletHeight - 1);
+        }
+        listener.Endpoints.WalletReceipts.Clear();
+        listener.Endpoints.DaemonSize = WalletHeight - 1;
+        // One check short of being marked.
+        var lost = Enumerable.Range(101, ZanoListener.LossLimit).Select(n => Invoice(n, InvoiceStatus.Settled, PaymentStatus.Settled, missingPolls: 4)).ToArray();
+        if (withOneOfItsPayments)
+        {
+            // Then the transaction is lost anyway, and the other 30 make no difference.
+            SetDetail(lost[0], "transactionId", Tx(1));
+        }
+        else
+        {
+            lost = lost[1..];
+        }
+        listener.Scanned = [.. listener.Scanned, .. lost];
+
+        await listener.PollAsync(1);
+
+        AssertStatus(PaymentStatus.Unaccounted, lost);
     }
 
     // The check of the chain asks for the wallet's newest transfer that is 10 blocks deep.

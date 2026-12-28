@@ -1029,17 +1029,16 @@ namespace BTCPayServer.Plugins.Zano.Services
                 }
             }
 
-            // Circuit breaker: when more settled payments are lost than an ordinary reorg
-            // explains, none of them is marked. They go on hold, and with them the ones that
-            // have not had all their checks yet: if some come back, the rest stays on hold.
+            // Circuit breaker: when more transactions are lost than an ordinary reorg explains,
+            // none of their settled payments is marked. They go on hold, and with them the ones
+            // that have not had all their checks yet: if some come back, the rest stays on hold.
+            // A transaction counts once. How many invoices it pays is up to the payer.
             if (due.Count > 0)
             {
                 var firstMiss = evidence.LatestFirstMissOf(dueKeys);
                 var missing = due.ToList();
-                var lostEarlier = 0;
-                // Payments this pass did not load could be missing too. All assets of a
-                // wallet share its endpoints and database, so this does not last.
-                var unknown = allPaymentsLoaded ? 0 : LossLimit;
+                var lost = due.Select(p => p.Details.TransactionId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var unknown = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var (ctx, invoice, payment, key) in work)
                 {
                     var details = ctx.Handler.ParsePaymentDetails(payment.Details);
@@ -1053,25 +1052,27 @@ namespace BTCPayServer.Plugins.Zano.Services
                     if (unmatched && details.MissingPollCount > 0)
                     {
                         missing.Add((ctx, invoice, payment, details));
+                        lost.Add(details.TransactionId);
                     }
                     else if (WentMissingRecently(details, now))
                     {
-                        lostEarlier++;
+                        lost.Add(details.TransactionId);
                     }
                     else if (unmatched && !evidence.IsAccountedForSince(key, firstMiss))
                     {
-                        unknown++;
+                        unknown.Add(details.TransactionId);
                     }
                 }
+                unknown.ExceptWith(lost);
 
                 var ready = due.Where(p => p.Details.HeldAt is null).ToList();
-                if (missing.Count + lostEarlier > LossLimit)
+                if (lost.Count > LossLimit)
                 {
                     var added = missing.Where(p => p.Details.HeldAt is null).ToList();
                     if (added.Count > 0)
                     {
                         _logger.LogCritical(
-                            "Zano reconciliation: {Count} settled payments look lost and are now on hold, because more than {Limit} went missing within {Minutes} minutes. They stay settled. Check that the daemon at BTCPAY_ZANO_DAEMON_URI and the wallet at BTCPAY_ZANO_WALLET_DAEMON_URI are healthy and on the same chain. The stores were not notified. If the loss is real, tell them:{Payments}",
+                            "Zano reconciliation: {Count} settled payments look lost and are now on hold, because more than {Limit} transactions went missing within {Minutes} minutes. They stay settled. Check that the daemon at BTCPAY_ZANO_DAEMON_URI and the wallet at BTCPAY_ZANO_WALLET_DAEMON_URI are healthy and on the same chain. The stores were not notified. If the loss is real, tell them:{Payments}",
                             added.Count, LossLimit, (int)LossWindow.TotalMinutes,
                             string.Concat(added.Select(p => FormattableString.Invariant(
                                 $"\n  invoice {p.Invoice.Id}, store {p.Invoice.StoreId}, {p.Payment.Value} {p.Payment.Currency}, tx {p.Details.TransactionId}"))));
@@ -1084,9 +1085,11 @@ namespace BTCPayServer.Plugins.Zano.Services
                         updated.Add((payment, invoice));
                     }
                 }
-                else if (missing.Count + lostEarlier + unknown > LossLimit)
+                else if (!allPaymentsLoaded || lost.Count + unknown.Count > LossLimit)
                 {
-                    // Not a hold: the next passes answer it one way or the other.
+                    // Not a hold: the next passes answer it one way or the other. Payments that
+                    // this pass did not load could be missing too, and that does not last: all
+                    // assets of a wallet share its endpoints and database.
                     if (ready.Count > 0 && ShouldLogCritical($"unaccount-wait:{walletKey}", now))
                     {
                         _logger.LogWarning(
@@ -1929,9 +1932,9 @@ namespace BTCPayServer.Plugins.Zano.Services
             return null;
         }
 
-        // Most settled payments of a wallet that may go missing within LossWindow and still be
-        // marked Unaccounted. When more do, all that are missing go on hold instead
-        // (blast-radius cap), because a faulty or wrong node is the usual cause.
+        // Most transactions of a wallet that may go missing within LossWindow and still have
+        // their settled payments marked Unaccounted. When more do, all payments that are missing
+        // go on hold instead (blast-radius cap), because a faulty or wrong node is the usual cause.
         internal const int LossLimit = 3;
 
         // How long a payment counts toward the limit after it was marked, went on hold or came
