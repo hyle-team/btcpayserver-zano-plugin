@@ -69,7 +69,6 @@ namespace BTCPayServer.Plugins.Zano.RPC
             "getblockheaderbyheight",
             "get_blocks_details",
             "get_bulk_payments",
-            "get_asset_info",
             "make_integrated_address",
             "open_wallet"
         };

@@ -26,6 +26,7 @@ namespace BTCPayServer.Plugins.Zano.Configuration
 
     public class ZanoConfigurationItem
     {
+        public ZanoSpecificBtcPayNetwork Network { get; set; }
         public Uri DaemonRpcUri { get; set; }
         public Uri InternalWalletRpcUri { get; set; }
         public string WalletDirectory { get; set; }

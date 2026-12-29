@@ -1,0 +1,13 @@
+@using BTCPayServer.Plugins.Zano.Configuration
+@using BTCPayServer.Plugins.Zano.Services
+@inject ZanoConfiguration ZanoConfiguration
+@inject ZanoRpcProvider ZanoRpcProvider
+@model IEnumerable<string>
+
+@foreach (var cryptoCode in Model)
+{
+    if (ZanoAssetTexts.ForAdmin(ZanoConfiguration.ZanoConfigurationItems[cryptoCode].Network, ZanoRpcProvider.Assets) is { } problem)
+    {
+        <div class="alert alert-warning text-break mt-4" role="alert" id="ZanoAssetNotice-@cryptoCode">@problem</div>
+    }
+}

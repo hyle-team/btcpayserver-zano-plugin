@@ -36,6 +36,8 @@
             </div>
         }
 
+        <partial name="/Views/Zano/ZanoAssetNotice.cshtml" model="new[] { Model.CryptoCode }" />
+
         <form method="post" asp-action="GetStoreZanoPaymentMethod"
               asp-route-storeId="@Context.GetRouteValue("storeId")"
               asp-route-cryptoCode="@Context.GetRouteValue("cryptoCode")"

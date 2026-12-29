@@ -27,6 +27,8 @@
             shows up here.
         </p>
 
+        <partial name="/Views/Zano/ZanoAssetNotice.cshtml" model="Model.Rows.Select(row => row.CryptoCode)" />
+
         @if (!Model.Rows.Any())
         {
             <div class="alert alert-info">

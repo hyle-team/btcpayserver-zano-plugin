@@ -56,6 +56,7 @@ namespace BTCPayServer.Plugins.Zano.Services
         private async Task StartSummaryLoop(CancellationToken cancellation, string cryptoCode)
         {
             Logs.PayServer.LogInformation("Starting Zano daemon summary updater ({CryptoCode})", cryptoCode);
+            ZanoAssetState? logged = null;
             try
             {
                 while (!cancellation.IsCancellationRequested)
@@ -63,6 +64,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                     try
                     {
                         await _zanoRpcProvider.UpdateSummary(cryptoCode);
+                        logged = LogAsset(cryptoCode, logged);
                         if (_zanoRpcProvider.IsAvailable(cryptoCode))
                         {
                             await Task.Delay(TimeSpan.FromMinutes(1), cancellation);
@@ -83,6 +85,32 @@ namespace BTCPayServer.Plugins.Zano.Services
             {
                 // ignored
             }
+        }
+
+        // One line per change. Nothing while the node is away, because that is no news about the asset.
+        internal ZanoAssetState? LogAsset(string cryptoCode, ZanoAssetState? logged)
+        {
+            if (_zanoConfiguration.ZanoConfigurationItems[cryptoCode].Network is not { IsNative: false } asset
+                || !_zanoRpcProvider.Summaries.TryGetValue(cryptoCode, out var summary) || !summary.Synced)
+            {
+                return logged;
+            }
+
+            var state = _zanoRpcProvider.Assets.StateOf(asset);
+            if (state == logged)
+            {
+                return logged;
+            }
+            if (state == ZanoAssetState.Confirmed)
+            {
+                Logs.PayServer.LogInformation("{CryptoCode}: the Zano chain confirms {Decimals} decimals", cryptoCode, asset.Divisibility);
+            }
+            else
+            {
+                Logs.PayServer.Log(state == ZanoAssetState.Unchecked ? LogLevel.Warning : LogLevel.Error,
+                    "{Problem}", ZanoAssetTexts.ForAdmin(asset, _zanoRpcProvider.Assets));
+            }
+            return state;
         }
 
         private async Task StartWalletPollLoop(CancellationToken cancellation, ZanoWalletGroup walletGroup)

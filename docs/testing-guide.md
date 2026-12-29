@@ -120,6 +120,8 @@ docker compose -f BTCPayServer.Plugins.IntegrationTests/docker-compose.yml run t
 docker compose -f BTCPayServer.Plugins.IntegrationTests/docker-compose.yml down -v
 ```
 
+The suite lists Freedom Dollar of the public test network as an extra asset, and the node has to confirm its decimals. If you use a node of another chain, set `BTCPAY_ZANO_EXTRA_ASSETS` to `QAASSET|<asset_id>|4|Fixture Asset|pegged_usd` with an asset of that chain that has 4 decimals.
+
 See the repository README for the integration suite's node and wallet requirements. Use the manual browser cases above to verify the deployed checkout. Automated source tests do not replace a funded testnet payment or installation test of the exact package.
 
 ---
@@ -136,6 +138,7 @@ See the repository README for the integration suite's node and wallet requiremen
 | Payment not detected | Check wallet sync, paged get_recent_txs_and_info2 results, and matching payment ID and asset |
 | Wrong amount displayed | Divisibility issue (should be 12 decimal places) |
 | Address doesn't start with iZ | Integrated address generation failed — check make_integrated_address RPC |
+| Invoice shows no option for an extra asset | Wrong decimals or unknown asset ID in BTCPAY_ZANO_EXTRA_ASSETS. **Store Settings > Zano assets** and the server log say which |
 
 ## Architecture
 
@@ -156,6 +159,7 @@ BTCPay plugin (every 15s) → get_recent_txs_and_info2 → wallet RPC
 | Method | Target | Purpose |
 |--------|--------|---------|
 | `getinfo` | Daemon | Sync status, block height |
+| `get_asset_info` | Daemon | Confirm the decimals of each extra asset, once after a start |
 | `get_wallet_info` | Wallet | Wallet height, address |
 | `make_integrated_address` | Wallet | Generate unique address per invoice |
 | `get_recent_txs_and_info2` | Wallet | Discover payments by payment ID and asset |

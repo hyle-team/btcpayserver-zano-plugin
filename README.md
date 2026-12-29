@@ -34,7 +34,7 @@ TICKER|asset_id|decimals|DisplayName|rate_mode|rate_param
 
 - **`TICKER`** — short symbol (uppercase in the final crypto code; e.g. `USDZ` → payment method `ZANOUSDZ`). Must not be `ZANO`.
 - **`asset_id`** — 64-hex Zano asset ID. Must not equal the native ZANO asset ID.
-- **`decimals`** — atomic-unit divisibility (integer, 0–18).
+- **`decimals`** — number of decimals of the asset on the Zano chain (integer, 0–18). It has to match the chain, see [Look up the decimals](#look-up-the-decimals).
 - **`DisplayName`** *(optional)* — shown in the store wallet nav and checkout. Falls back to the ticker.
 - **`rate_mode`** *(optional)* — how BTCPay converts invoice currency → asset amount. One of:
   - `none` *(default)* — no automatic rate; configure manually in BTCPay's rate rules.
@@ -55,6 +55,22 @@ Registers two extra payment methods in addition to native ZANO:
 - `ZANOBTCZ` — "Wrapped BTC", 12 decimals. Configure a supported rate source for it in BTCPay's UI.
 
 Each extra asset appears under **Store Settings > Zano** with its own enable/disable toggle and confirmation-threshold setting. The checkout badge shows the asset ticker, and the payment URI includes `&asset_id=…` so customer wallets can pre-select the correct asset.
+
+### Look up the decimals
+
+The number of decimals belongs to the asset and never changes. Ask your node for it. This example asks for Freedom Dollar on the test network:
+
+```bash
+curl -s http://127.0.0.1:11211/json_rpc -d '{"jsonrpc":"2.0","id":0,"method":"get_asset_info","params":{"asset_id":"625829188fa787fb71153aa09d251c162be072eaf5402888032d014d7ad4bf9e"}}'
+```
+
+The answer contains `"decimal_point": 4` and `"status": "OK"`, so this asset is listed with `4`. With `"status": "NOT_FOUND"` the node does not know the asset ID. The `0` that it sends along is not the number of decimals.
+
+With a wrong number, payments would count ten, a hundred or more times too much or too little. So BTCPay Server asks the node the same question after each start:
+
+- If the number in the list is wrong or the node does not know the asset ID, new invoices do not offer the asset. ZANO and the other assets are not affected. The server log and **Store Settings > Zano assets** say what is wrong. Correct the list and restart BTCPay Server, nothing else is needed.
+- If the node does not answer the question, new invoices do not offer the asset either. BTCPay Server asks again every minute.
+- An open invoice keeps the number it was made with. If that number is wrong, its payments are not counted. The store gets a notification for each of them, with the true amount. Check the payment in the wallet that can spend, or ask the server admin to do it. Then mark the invoice by hand.
 
 ### Notes & limits
 

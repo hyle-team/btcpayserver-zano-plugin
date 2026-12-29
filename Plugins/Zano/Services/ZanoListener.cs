@@ -25,7 +25,7 @@ using Newtonsoft.Json.Linq;
 
 namespace BTCPayServer.Plugins.Zano.Services
 {
-    public class ZanoListener : EventHostedServiceBase
+    public partial class ZanoListener : EventHostedServiceBase
     {
         private readonly InvoiceRepository _invoiceRepository;
         private readonly EventAggregator _eventAggregator;
@@ -239,7 +239,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                     }
                     return (
                         Invoice: entity,
-                        ExistingPayments: (IEnumerable<PaymentEntity>)existing,
+                        ExistingPayments: LeaveOutHeldBack(handler, existing),
                         Prompt: entity.GetPaymentPrompt(paymentMethodId),
                         AssetId: assetId,
                         ConfirmationThreshold: promptDetails?.InvoiceSettledConfirmationThreshold,
@@ -328,6 +328,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                 }
 
                 allTransfers.AddRange(result.Transfers);
+                LeaveOutHeldBack(result.Transfers);
 
                 if (result.Transfers.Count < PageSize)
                 {
@@ -567,6 +568,11 @@ namespace BTCPayServer.Plugins.Zano.Services
                     break;
                 }
                 lastAttemptedKey = key;
+
+                if (await IsHeldBackAsync(ctx.Handler, invoice, existing, existingDetails, cancellationToken))
+                {
+                    continue;
+                }
 
                 // Cached positives are not trusted in the tail of the reconciliation
                 // window (a drop right after a cache fill there could ride cached
@@ -1382,6 +1388,8 @@ namespace BTCPayServer.Plugins.Zano.Services
             if (promptDetails == null || prompt.Divisibility is < 0 or > 18 ||
                 ZanoOnChainPaymentMethodDetails.ResolveAssetId(handler.Network, promptDetails.AssetId) is not { } quotedAsset ||
                 !string.Equals(quotedAsset, assetId, StringComparison.OrdinalIgnoreCase))
+                return;
+            if (await IsHeldBackAsync(handler, invoice, quotedAsset, txId, paymentId, totalAmount, cancellationToken))
                 return;
             var details = new ZanoPaymentData()
             {
