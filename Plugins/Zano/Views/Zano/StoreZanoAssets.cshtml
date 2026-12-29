@@ -14,15 +14,23 @@
     <div class="col-md-8">
         <h3>Zano assets</h3>
         <form method="post" asp-action="SetWalletAccess" asp-route-storeId="@Model.StoreId" class="mb-3">
-            <p>Shared wallet access is @(Model.WalletApproved ? "approved" : "not approved") for this store.</p>
+            @if (Model.WalletApproved)
+            {
+                <p>Shared wallet access is approved for this store.</p>
+            }
+            else
+            {
+                <p>Shared wallet access is not approved for this store. New invoices offer no Zano asset until you approve it.</p>
+            }
             <button type="submit" name="approved" value="@(!Model.WalletApproved ? "true" : "false")"
                     class="btn btn-secondary" id="ZanoWalletAccess">
                 @(Model.WalletApproved ? "Revoke shared wallet access" : "Approve shared wallet access")
             </button>
         </form>
         <p class="text-secondary" permission="@Policies.CanModifyStoreSettings">
-            Pick which Zano networks this store accepts. Anything left unticked is
-            hidden from invoices and the per-method config page. Native ZANO and
+            Pick which Zano networks this store may accept. Anything left unticked is
+            hidden from invoices and the per-method config page. An allowed network also
+            has to be enabled on its own page in the menu. Native ZANO and
             each Confidential Asset registered via <code>BTCPAY_ZANO_EXTRA_ASSETS</code>
             shows up here.
         </p>
@@ -39,7 +47,7 @@
                 <table class="table">
                     <thead>
                         <tr>
-                            <th>Enabled</th>
+                            <th>Allowed</th>
                             <th>Crypto code</th>
                         </tr>
                     </thead>

@@ -5,7 +5,9 @@ Accept [Zano](https://zano.org) payments in BTCPay Server. Privacy-focused crypt
 > [!WARNING]
 > This plugin shares a single Zano wallet across all stores in the BTCPay Server instance. Use this plugin only if you are not sharing your instance.
 
-After installing or upgrading, a server administrator must approve each store in **Store Settings > Zano assets**. Click **Approve shared wallet access**. A server administrator can grant or revoke access without joining the store. A store owner can then enable the approved payment methods available to them through Greenfield. Revoking access prevents new Zano payment addresses for that store. Existing invoices with an address can still receive payment.
+A server administrator must approve each store in **Store Settings > Zano assets**. Click **Approve shared wallet access**. Until then, new invoices of the store offer no ZANO. A server administrator can grant or revoke access without joining the store. A store owner can then enable the approved payment methods available to them through Greenfield. Revoking access prevents new Zano payment addresses for that store. Existing invoices with an address can still receive payment.
+
+When you upgrade from 1.2.3 or older, a store that already offers Zano is approved automatically if only server administrators can change its settings. In every other store somebody else may have enabled Zano, so the administrators get a notification with a link to the button.
 
 Open invoices keep the asset ID and decimal precision that were quoted. When retiring an asset, keep its ticker registered until its invoices are complete. If you reuse a ticker for a different asset, existing invoices will still request and accept their original asset.
 

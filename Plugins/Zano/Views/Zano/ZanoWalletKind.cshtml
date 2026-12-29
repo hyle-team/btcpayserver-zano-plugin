@@ -1,0 +1,18 @@
+@using BTCPayServer.Plugins.Zano.Services
+@using ZanoPaymentMethodViewModel = BTCPayServer.Plugins.Zano.Controllers.UIZanoStoreController.ZanoPaymentMethodViewModel
+@inject ZanoRpcProvider ZanoRpcProvider
+@model ZanoPaymentMethodViewModel
+
+@if (Model.Summary.WalletAvailable && await ZanoRpcProvider.IsWatchOnlyWallet(Model.CryptoCode, Context.RequestAborted) is { } watchOnly)
+{
+    <li class="list-group-item" id="ZanoWalletKind">
+        @if (watchOnly)
+        {
+            <text>Wallet type: <strong>Watch-only wallet</strong>. It can receive coins but not send them. To send, use the wallet that it was copied from.</text>
+        }
+        else
+        {
+            <text>Wallet type: <strong>Hot wallet</strong>. It can send coins. Whoever breaks into this server can take the coins of all its stores, so regularly withdraw them to a different wallet.</text>
+        }
+    </li>
+}

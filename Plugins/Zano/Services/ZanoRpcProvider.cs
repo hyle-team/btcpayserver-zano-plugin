@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Net.Http;
+using System.Threading;
 using System.Threading.Tasks;
 
 using BTCPayServer.Plugins.Zano.Configuration;
@@ -9,6 +10,8 @@ using BTCPayServer.Plugins.Zano.RPC;
 using BTCPayServer.Plugins.Zano.RPC.Models;
 
 using Microsoft.Extensions.Logging;
+
+using Newtonsoft.Json;
 
 namespace BTCPayServer.Plugins.Zano.Services
 {
@@ -59,6 +62,38 @@ namespace BTCPayServer.Plugins.Zano.Services
         {
             return summary is { Synced: true, WalletAvailable: true, WalletHeight: > 0 } &&
                    summary.WalletHeight >= summary.CurrentHeight - MaxWalletBehindBlocks;
+        }
+
+        // A page waits for this answer, so the limit is shorter than for a poll.
+        private static readonly TimeSpan WalletKindTimeout = TimeSpan.FromSeconds(3);
+
+        // Asked anew each time and not kept with the summary, because somebody can exchange
+        // the wallet between two polls. Null means that the wallet did not say it.
+        public async Task<bool?> IsWatchOnlyWallet(string cryptoCode, CancellationToken cancellation = default)
+        {
+            if (!WalletRpcClients.TryGetValue(cryptoCode.ToUpperInvariant(), out var walletRpcClient))
+            {
+                return null;
+            }
+
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+            timeout.CancelAfter(WalletKindTimeout);
+            try
+            {
+                var wallet = await walletRpcClient.SendCommandAsync<JsonRpcClient.NoRequestModel, WalletKind>(
+                    "get_wallet_info", JsonRpcClient.NoRequestModel.Instance, timeout.Token);
+                return wallet?.IsWatchOnly;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        // GetWalletInfoResponse has a plain bool here, which is false as well when the wallet does not send the field.
+        private sealed class WalletKind
+        {
+            [JsonProperty("is_whatch_only")] public bool? IsWatchOnly { get; set; } // the wallet spells it this way
         }
 
         public async Task<ZanoSummary> UpdateSummary(string cryptoCode)
