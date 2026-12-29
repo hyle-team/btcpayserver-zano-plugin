@@ -40,18 +40,23 @@ namespace BTCPayServer.Plugins.Zano.Payments
                 return;
             }
             context.Model.CheckoutBodyComponentName = BitcoinCheckoutModelExtension.CheckoutBodyComponentName;
+            // The invoice can have payments in other coins too. Of its own ones the page names
+            // the confirmations of the one that has to wait longest.
             var details = context.InvoiceEntity.GetPayments(true)
+                    .Where(p => p.PaymentMethodId == PaymentMethodId)
                     .Select(p => p.GetDetails<ZanoPaymentData>(handler))
                     .Where(p => p is not null)
-                    .FirstOrDefault();
+                    .MaxBy(p => Required(p) - p.ConfirmationCount);
             if (details is not null)
             {
                 context.Model.ReceivedConfirmations = details.ConfirmationCount;
-                context.Model.RequiredConfirmations = (int)ZanoListener.ConfirmationsRequired(details, context.InvoiceEntity.SpeedPolicy);
+                context.Model.RequiredConfirmations = (int)Required(details);
             }
 
             context.Model.InvoiceBitcoinUrl = paymentLinkExtension.GetPaymentLink(context.Prompt, context.UrlHelper);
             context.Model.InvoiceBitcoinUrlQR = context.Model.InvoiceBitcoinUrl;
+
+            long Required(ZanoPaymentData payment) => ZanoListener.ConfirmationsRequired(payment, context.InvoiceEntity.SpeedPolicy);
         }
     }
 }

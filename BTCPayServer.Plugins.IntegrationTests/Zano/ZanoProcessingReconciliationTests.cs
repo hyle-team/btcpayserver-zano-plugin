@@ -107,8 +107,10 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
         Assert.Equal(PaymentStatus.Settled, Assert.Single((await s.Server.PayTester.InvoiceRepository.GetInvoice(state.Invoice.Id)).GetPayments(false)).Status);
     }
 
+    // A daemon that is behind also says that the payment is in the pool. So its word alone changes
+    // nothing. When the wallet has lost the block too, the fifth check takes the confirmations.
     [Fact]
-    public async Task AVerifiedReturnToPoolDowngradesASettledReceiptDespiteStaleWalletHeight()
+    public async Task AReturnToThePoolCountsWhenTheWalletLostTheBlockToo()
     {
         await using var s = CreatePlaywrightTester(newDb: true);
         var state = await PrepareAsync(s);
@@ -121,11 +123,24 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
         Assert.Equal(PaymentStatus.Settled, Assert.Single((await repository.GetInvoice(state.Invoice.Id)).GetPayments(false)).Status);
 
         fixture.Daemon.Reply = "{\"result\":{\"status\":\"OK\",\"tx_info\":{\"keeper_block\":-1}}}";
+        fixture.Daemon.IncludesPayment = false;
         var restarted = await RestartAfterSettlementAsync(s, state.Invoice.Id);
-        await restarted.UpdateAllPaymentStatesForWalletGroupAsync(Group(s), token);
-        var reverted = Assert.Single((await repository.GetInvoice(state.Invoice.Id)).GetPayments(false));
+        Assert.Equal(PaymentStatus.Settled, (await PollAsync(10)).Status);
+
+        (fixture.Wallet.Waiting, fixture.Wallet.Receipts) = (fixture.Wallet.Receipts, []);
+        Assert.Equal(PaymentStatus.Settled, (await PollAsync(4)).Status);
+        var reverted = await PollAsync(1);
         Assert.Equal(PaymentStatus.Processing, reverted.Status);
         Assert.Equal(0, state.Handler.ParsePaymentDetails(reverted.Details).ConfirmationCount);
+
+        async Task<PaymentEntity> PollAsync(int polls)
+        {
+            for (var poll = 0; poll < polls; poll++)
+            {
+                await restarted.UpdateAllPaymentStatesForWalletGroupAsync(Group(s), token);
+            }
+            return Assert.Single((await repository.GetInvoice(state.Invoice.Id)).GetPayments(false));
+        }
     }
 
     [Fact]
@@ -192,6 +207,56 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
     internal static string Confirmed(long height, int depth = 10) =>
         new JObject { ["result"] = new JObject { ["status"] = "OK", ["tx_info"] = new JObject { ["keeper_block"] = height - depth } } }.ToString();
 
+    // A payment after the monitoring date, through the real database, address index and
+    // invoice watcher. An unrelated transfer beside it is asked for once.
+    [Fact]
+    public async Task APaymentAfterTheMonitoringDateIsRecordedAndMakesTheInvoicePaidLate()
+    {
+        await using var s = CreatePlaywrightTester(newDb: true);
+        var listener = await ZanoReceiptTests.StartAsync(s);
+        await s.Server.PayTester.GetService<IEnumerable<IHostedService>>().OfType<ZanoSummaryUpdaterHostedService>().Single().StopAsync(TestContext.Current.CancellationToken);
+        var rpc = s.Server.PayTester.GetService<ZanoRpcProvider>();
+        var height = rpc.Summaries["ZANO"].CurrentHeight;
+        var repository = s.Server.PayTester.InvoiceRepository;
+        var id = await s.CreateInvoice(amount: 1, currency: "ZANO");
+        // Monitoring ends one hour after the expiry, so both dates are in the past.
+        await repository.UpdateInvoiceExpiry(id, TimeSpan.FromHours(-2));
+        s.Server.PayTester.GetService<EventAggregator>().Publish(new InvoiceNeedUpdateEvent(id));
+        await TestUtils.EventuallyAsync(async () => Assert.Equal(InvoiceStatus.Expired, (await repository.GetInvoice(id)).Status));
+        var invoice = await repository.GetInvoice(id);
+        Assert.True(invoice.MonitoringExpiration < DateTimeOffset.UtcNow);
+
+        var handler = (ZanoPaymentMethodHandler)s.Server.PayTester.GetService<PaymentMethodHandlerDictionary>()[PaymentTypes.CHAIN.GetPaymentMethodId("ZANO")];
+        var prompt = invoice.GetPaymentPrompt(handler.PaymentMethodId)!;
+        var paymentId = handler.ParsePaymentPromptDetails(prompt.Details).PaymentId;
+        var tx = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+        using var fixture = new ProbeFixture(rpc, height, Confirmed(height));
+        fixture.Wallet.Addresses[paymentId] = prompt.Destination;
+        fixture.Wallet.Receipts =
+        [
+            Receipt(tx, paymentId, height - 10, ZanoAssets.NativeAssetId, 1_000_000_000_000m),
+            Receipt(Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N"), "00000000000000ff", height - 10, ZanoAssets.NativeAssetId, 1_000_000_000_000m)
+        ];
+
+        for (var pass = 0; pass < 3; pass++)
+        {
+            await listener.UpdateAllPaymentStatesForWalletGroupAsync(Group(s), TestContext.Current.CancellationToken);
+        }
+
+        await TestUtils.EventuallyAsync(async () =>
+            Assert.Equal(InvoiceExceptionStatus.PaidLate, (await repository.GetInvoice(id)).ExceptionStatus));
+        var after = await repository.GetInvoice(id);
+        Assert.Equal(InvoiceStatus.Expired, after.Status);
+        var payment = Assert.Single(after.GetPayments(false));
+        Assert.Equal(($"{tx}#{paymentId}", 1m, PaymentStatus.Settled), (payment.Id, payment.Value, payment.Status));
+        Assert.Equal(prompt.Destination, payment.Destination);
+        Assert.Equal(2, fixture.Wallet.AddressLookups);
+
+        // It is now watched for a drop like any settled payment.
+        var selected = await listener.SelectReconciliationInvoiceIds(handler.PaymentMethodId, DateTimeOffset.UtcNow, TestContext.Current.CancellationToken);
+        Assert.Contains(id, selected);
+    }
+
     private static async Task<ZanoListener> RestartAfterSettlementAsync(PlaywrightTester s, string invoiceId)
     {
         var tester = s.Server.PayTester;
@@ -237,7 +302,7 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
         private readonly JsonRpcClient _daemon;
         private readonly HttpClient _walletClient;
         private readonly HttpClient _daemonClient;
-        public HistoryTransport Wallet { get; } = new();
+        public HistoryTransport Wallet { get; }
         public DaemonTransport Daemon { get; }
 
         public ProbeFixture(ZanoRpcProvider rpc, long height, string reply, string cryptoCode = "ZANO")
@@ -246,6 +311,7 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
             _cryptoCode = cryptoCode;
             _wallet = rpc.WalletRpcClients[cryptoCode];
             _daemon = rpc.DaemonRpcClients[cryptoCode];
+            Wallet = new HistoryTransport(height);
             Daemon = new DaemonTransport(height, reply);
             _walletClient = new HttpClient(Wallet);
             _daemonClient = new HttpClient(Daemon);
@@ -302,9 +368,10 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
                             ["id"] = height.ToString("x64"),
                             ["prev_id"] = (height - 1).ToString("x64"),
                             ["is_orphan"] = false,
+                            // The coinbase transaction comes first, in every block.
                             ["transactions_details"] = IncludesPayment && height == InclusionHeight
-                                ? new JArray(new JObject { ["id"] = _tx })
-                                : new JArray()
+                                ? new JArray(new JObject { ["id"] = new string('c', 64) }, new JObject { ["id"] = _tx })
+                                : new JArray(new JObject { ["id"] = new string('c', 64) })
                         });
                     }
                     result = new JObject { ["result"] = new JObject { ["status"] = "OK", ["blocks"] = blocks } };
@@ -332,22 +399,50 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
         }
     }
 
-    internal sealed class HistoryTransport : HttpMessageHandler
+    internal sealed class HistoryTransport(long size) : HttpMessageHandler
     {
         public int Pages { get; private set; }
+
+        // Newest first. Null is a history without an end and without a payment of ours.
         public object[]? Receipts { get; set; }
+
+        // Transfers that wait for a block: on top of the first page and without an index.
+        public object[] Waiting { get; set; } = [];
+        public Dictionary<string, string> Addresses { get; } = [];
+        public int AddressLookups { get; private set; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var payload = JObject.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            if (payload.Value<string>("method") == "make_integrated_address")
+            {
+                AddressLookups++;
+                var address = Addresses.GetValueOrDefault(payload["params"]!.Value<string>("payment_id")!, "iZunknown");
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(new JObject { ["result"] = new JObject { ["integrated_address"] = address } }.ToString(), Encoding.UTF8, "application/json")
+                };
+            }
+            if (payload.Value<string>("method") == "get_wallet_info")
+            {
+                return Json(new JObject { ["current_height"] = size - 1, ["is_whatch_only"] = false });
+            }
             Assert.Equal("get_recent_txs_and_info2", payload.Value<string>("method"));
             var offset = payload["params"]!["offset"]!.Value<int>();
             Pages++;
-            var transfers = Receipts ?? Enumerable.Range(offset, 200)
+            var history = Receipts ?? Enumerable.Range(offset, 200)
                 .Select(i => (object)new { tx_hash = $"other-{i}", subtransfers_by_pid = Array.Empty<object>() }).ToArray();
-            return new HttpResponseMessage(HttpStatusCode.OK)
+            var result = new JObject
             {
-                Content = new StringContent(new JObject { ["result"] = new JObject { ["transfers"] = JArray.FromObject(transfers) } }.ToString(), Encoding.UTF8, "application/json")
+                ["transfers"] = JArray.FromObject(offset == 0 ? Waiting.Concat(history) : history),
+                ["total_transfers"] = Receipts?.Length ?? 1_000_000,
+                ["last_item_index"] = Math.Max(0, offset + history.Length - 1)
             };
+            return Json(result);
         }
+
+        private static HttpResponseMessage Json(JObject result) => new(HttpStatusCode.OK)
+        {
+            Content = new StringContent(new JObject { ["result"] = result }.ToString(), Encoding.UTF8, "application/json")
+        };
     }
 }

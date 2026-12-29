@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -9,6 +10,13 @@ using BTCPayServer.Plugins.Zano.RPC.Models;
 using Microsoft.Extensions.Caching.Memory;
 
 namespace BTCPayServer.Plugins.Zano.Services;
+
+// Blocks counted from a transaction's block on. AtLeast: the chain goes on after them.
+internal readonly record struct ZanoConfirmations(long Count, bool AtLeast = false)
+{
+    // The number for a payment that needs target of them. Null: more have to be counted first.
+    public long? For(long target) => Count >= target || !AtLeast ? Count : null;
+}
 
 internal sealed class ZanoChainEvidence
 {
@@ -22,7 +30,7 @@ internal sealed class ZanoChainEvidence
     public static bool SameHash(string left, string right) =>
         IsHash(left) && string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 
-    public async Task<long?> CountConfirmationsAsync(JsonRpcClient daemon, string txId,
+    public async Task<ZanoConfirmations?> CountConfirmationsAsync(JsonRpcClient daemon, string txId,
         long height, long target, CancellationToken token)
     {
         if (height <= 0 || !IsHash(txId))
@@ -47,7 +55,7 @@ internal sealed class ZanoChainEvidence
         }
 
         if (proven >= target && proven > 0)
-            return proven;
+            return new(proven, AtLeast: true);
 
         var resumed = proven > 0;
         var requests = 0;
@@ -89,8 +97,7 @@ internal sealed class ZanoChainEvidence
                 break;
         } while (proven < target && requests < PagesPerProbe);
 
-        // A full capped slice is a lower bound, not evidence of a shorter chain.
-        if (proven == 0 || (proven < target && !reachedTip))
+        if (proven == 0)
             return null;
 
         if ((resumed || requests > 1) && !await IsCanonicalAsync(daemon, height + proven - 1, lastHash, token))
@@ -98,7 +105,20 @@ internal sealed class ZanoChainEvidence
             _prefixes.Remove(key);
             return null;
         }
-        return proven;
+        // A full slice is a lower bound, not evidence of a shorter chain.
+        return new(proven, AtLeast: !reachedTip);
+    }
+
+    // The transactions of the main chain's block at that height. Null when the daemon has no
+    // block there: it may only be behind.
+    public static async Task<HashSet<string>> GetBlockTransactionsAsync(JsonRpcClient daemon, long height, CancellationToken token)
+    {
+        var response = await daemon.SendCommandAsync<object, MainChainRangeResponse>(
+            "get_blocks_details", new { height_start = height, count = 1, ignore_transactions = false }, token);
+        // A block always lists its coinbase transaction.
+        return IsOk(response?.Status) && response.Blocks is [{ IsOrphan: false, Transactions.Length: > 0 } block] && block.Height == height
+            ? block.Transactions.Select(tx => tx?.Id ?? "").ToHashSet(StringComparer.OrdinalIgnoreCase)
+            : null;
     }
 
     private static async Task<bool> IsCanonicalAsync(JsonRpcClient daemon, long height, string hash, CancellationToken token)

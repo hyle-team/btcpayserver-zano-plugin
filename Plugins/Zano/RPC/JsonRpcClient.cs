@@ -167,6 +167,13 @@ namespace BTCPayServer.Plugins.Zano.RPC
                 throw;
             }
 
+            if (response is null)
+            {
+                // An empty body or a literal "null" deserializes to null without
+                // throwing. Treat it as the malformed reply it is (not retried).
+                throw new JsonException($"Empty JSON-RPC response from method={method}");
+            }
+
             if (response.Error != null)
             {
                 throw new JsonRpcApiException()
