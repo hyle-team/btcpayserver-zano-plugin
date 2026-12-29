@@ -185,10 +185,15 @@ public class ZanoLookupOrderTests
         Assert.Equal(Enumerable.Range(6, LookupsPerPass).Select(Tx), listener.Endpoints.PassLookups.Take(LookupsPerPass));
     }
 
-    // Ten can join a pass, but the daemon has time for one, and a new late payment arrives every
-    // time. The oldest and one whose first try failed must not wait for the newest for ever.
-    [Fact]
-    public void WithLittleTimeNewestOldestAndTriedStillTakeTurns()
+    // Up to ten can join a pass, but the daemon has time for one, and a new late payment arrives
+    // every time. The oldest and one whose first try failed must not wait for the newest for ever.
+    // Those that join once more because there was no time for them use up no turn. If they did, the
+    // turn would come back to the same kind in every pass that nine or three can join.
+    [Theory]
+    [InlineData(10)]
+    [InlineData(9)]
+    [InlineData(3)]
+    public void WithLittleTimeNewestOldestAndTriedStillTakeTurns(int canJoin)
     {
         var receipts = new ZanoUnmatchedReceipts();
         var transfers = Enumerable.Range(1, 100).Select(n => Receipt(n)).ToList();
@@ -197,7 +202,7 @@ public class ZanoLookupOrderTests
         for (var pass = 0; pass < 60; pass++)
         {
             transfers.Insert(0, Receipt(1000 + pass));
-            var pending = receipts.Pending(transfers, new HashSet<string>()).Take(10).ToList();
+            var pending = receipts.Pending(transfers, new HashSet<string>()).Take(canJoin).ToList();
             pending.ForEach(receipts.Attempted);
             joined.AddRange(pending.Select(r => r.Id).Except(joined));
             var turn = joined.First(id => pending.Any(r => r.Id == id));

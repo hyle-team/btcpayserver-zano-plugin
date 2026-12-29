@@ -75,7 +75,8 @@ namespace BTCPayServer.Plugins.Zano.Services
                     Kind.ConfirmationsRegressed =>
                         $"Zano payment on {State(n)}invoice {n.InvoiceId} fell below its confirmation policy " +
                         $"(tx {Short(n.TransactionId)}, {n.Confirmations} conf) — likely a chain reorganization. Review before fulfilling.",
-                    Kind.PaymentRestored when n.BlockHeight > 0 =>
+                    // At least one as soon as it is in a block. In the pool, BlockHeight can be the block it had.
+                    Kind.PaymentRestored when n.Confirmations > 0 =>
                         $"Previously lost Zano payment on invoice {n.InvoiceId} is back on chain " +
                         $"(tx {Short(n.TransactionId)}, height {n.BlockHeight}, {n.Confirmations} conf) and is back in accounting as {n.RestoredStatus}.",
                     Kind.PaymentRestored =>
