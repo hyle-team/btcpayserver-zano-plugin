@@ -1,4 +1,6 @@
 using BTCPayServer.Abstractions.Contracts;
+using BTCPayServer.Client;
+using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
 using BTCPayServer.Payments;
 using BTCPayServer.Plugins.Zano.Configuration;
@@ -10,11 +12,15 @@ using BTCPayServer.Services.Notifications;
 using BTCPayServer.Services.Stores;
 using BTCPayServer.Tests;
 
+using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 
 using Newtonsoft.Json.Linq;
 
 using Xunit;
+
+using StoreData = BTCPayServer.Data.StoreData;
 
 namespace BTCPayServer.Plugins.IntegrationTests.Zano;
 
@@ -78,47 +84,117 @@ public class ZanoStoreApprovalUpgradeTests(ITestOutputHelper helper) : ZanoInteg
     }
 
     [Fact]
-    public async Task AStoreThatAServerAdminCanChangeKeepsZano()
+    public async Task OnlyStoresThatNobodyButServerAdminsCanChangeKeepZano()
     {
         await using var s = CreateServerTester(newDb: true);
         await s.StartAsync();
-        var admin = await CreateUserAsync(s, isAdmin: true);
-        var disabledAdmin = await CreateUserAsync(s, isAdmin: true);
-        await s.PayTester.GetService<UserService>().SetDisabled(disabledAdmin, true);
-        var owner = await CreateUserAsync(s, isAdmin: false);
+        var repository = s.PayTester.StoreRepository;
         var access = s.PayTester.GetService<ZanoStoreWalletAccess>();
+        var admin = s.NewAccount();
+        await admin.RegisterAsync(isAdmin: true);
+        var user = s.NewAccount();
+        await user.RegisterAsync();
+        var disabledAdmin = await CreateUserAsync(s, isAdmin: true);
+        var disabledUser = await CreateUserAsync(s, isAdmin: false);
+        await s.PayTester.GetService<UserService>().SetDisabled(disabledAdmin, true);
+        await s.PayTester.GetService<UserService>().SetDisabled(disabledUser, true);
+        var forgetfulAdmin = await CreateUserAsync(s, isAdmin: true);
+        await EnterWrongPasswordsAsync(s, forgetfulAdmin);
+        var ownRole = new StoreRoleId("May change settings");
+        await repository.AddOrUpdateStoreRole(ownRole, [Policies.CanModifyStoreSettings]);
 
-        var zano = await CreateStoreAsync(s, admin, "ZANO of an admin", "ZANO");
-        var asset = await CreateStoreAsync(s, admin, "Asset of an admin", "ZANOQAASSET");
-        var second = await CreateStoreAsync(s, owner, "Admin is the second owner", "ZANO");
-        await s.PayTester.StoreRepository.AddStoreUser(second.Id, admin, StoreRoleId.Owner);
-        var guest = await CreateStoreAsync(s, owner, "Admin is a guest", "ZANO");
-        await s.PayTester.StoreRepository.AddStoreUser(guest.Id, admin, StoreRoleId.Guest);
-        var disabled = await CreateStoreAsync(s, disabledAdmin, "Admin is disabled", "ZANO");
-        var refused = await CreateStoreAsync(s, admin, "Approval taken away", "ZANO");
-        await access.SetApprovalAsync(refused.Id, false);
-        var off = await CreateStoreAsync(s, admin, "Switched off", "ZANO");
-        await SwitchOffAsync(s, off);
-        var never = await CreateStoreAsync(s, admin, "Never offered it");
+        var expected = new List<(StoreData Store, string Outcome)>();
+        async Task<StoreData> Expect(string outcome, string name, string owner, string? member = null, StoreRoleId? role = null)
+        {
+            var store = await CreateStoreAsync(s, owner, name, "ZANO");
+            if (member is not null)
+            {
+                Assert.True(await repository.AddStoreUser(store.Id, member, role));
+            }
+            expected.Add((store, outcome));
+            return store;
+        }
+
+        // An admin owns the store and has sent an invitation.
+        await using var context = s.PayTester.GetService<ApplicationDbContextFactory>().CreateContext();
+        async Task ExpectInvited(string outcome, string name, string invited, StoreRoleId role, string? sql = null)
+        {
+            var store = await Expect(outcome, name, admin.UserId);
+            Assert.IsType<StoreRepository.CreateStoreInvitationResult.Success>(await repository.CreateStoreInvitation(store.Id, invited, role, admin.UserId));
+            if (sql is not null)
+            {
+                Assert.Equal(1, await context.Database.ExecuteSqlRawAsync(sql, store.Id));
+            }
+        }
+
+        await Expect("approved", "owned by an admin", admin.UserId);
+        await Expect("approved", "owned by an admin, with an employee", admin.UserId, user.UserId, StoreRoleId.Employee);
+        await Expect("approved", "owned by an admin and a disabled admin", admin.UserId, disabledAdmin, StoreRoleId.Owner);
+        await Expect("approved", "owned by an admin who entered wrong passwords", forgetfulAdmin);
+        await ExpectInvited("approved", "an employee is invited", user.UserId, StoreRoleId.Employee);
+        await ExpectInvited("approved", "another admin is invited as an owner", forgetfulAdmin, StoreRoleId.Owner);
+        await ExpectInvited("approved", "the invitation of an owner has expired", user.UserId, StoreRoleId.Owner,
+            "UPDATE store_invitations SET expires_at = created - interval '1 minute' WHERE store_id = {0}");
+        expected.Add((await CreateStoreAsync(s, admin.UserId, "an asset, owned by an admin", "ZANOQAASSET"), "approved"));
+
+        await Expect("waits", "owned by an admin and a user", admin.UserId, user.UserId, StoreRoleId.Owner);
+        await Expect("waits", "owned by an admin, a user has a role of its own", admin.UserId, user.UserId, ownRole);
+        await Expect("waits", "owned by an admin and a disabled user", admin.UserId, disabledUser, StoreRoleId.Owner);
+        await ExpectInvited("waits", "a user is invited as an owner", user.UserId, StoreRoleId.Owner);
+        await ExpectInvited("waits", "a user is invited with a role of its own", user.UserId, ownRole);
+        await ExpectInvited("waits", "the role of an invitation cannot be read", user.UserId, StoreRoleId.Employee,
+            "UPDATE store_invitations SET role_id = NULL WHERE store_id = {0}");
+        await Expect("waits", "owned by a disabled admin", disabledAdmin);
+        await Expect("waits", "owned by a disabled admin, another admin is a guest", disabledAdmin, admin.UserId, StoreRoleId.Guest);
+        await Expect("waits", "owned by a user, an admin is a guest", user.UserId, admin.UserId, StoreRoleId.Guest);
+
+        // BTCPay Server lets a store owner change the role of a member without asking him. This admin only agreed to be a guest.
+        var token = TestContext.Current.CancellationToken;
+        var ownerClient = await user.CreateClient();
+        var adminClient = await admin.CreateClient();
+        async Task<StoreData> MakeAdminAnOwner(StoreData store)
+        {
+            var added = await ownerClient.AddStoreUser(store.Id, new AddStoreUserDataRequest { Id = admin.UserId, StoreRole = "Guest" }, token);
+            await adminClient.AcceptStoreInvitation(added.StoreInvitation.Token, token);
+            await ownerClient.UpdateStoreUser(store.Id, admin.UserId, new StoreUserDataRequest { StoreRole = "Owner" }, token);
+            return store;
+        }
+
+        await MakeAdminAnOwner(await Expect("waits", "owned by a user who made an admin an owner", user.UserId));
+
+        // This owner has given his store away: only the admin can change it now.
+        var given = await MakeAdminAnOwner(await Expect("approved", "given to an admin, the former owner is a manager", user.UserId));
+        await ownerClient.UpdateStoreUser(given.Id, user.UserId, new StoreUserDataRequest { StoreRole = "Manager" }, token);
+
+        await access.SetApprovalAsync((await Expect("refused", "approval taken away", admin.UserId)).Id, false);
+        await SwitchOffAsync(s, await Expect("untouched", "switched off", admin.UserId));
+        expected.Add((await CreateStoreAsync(s, admin.UserId, "never offered it"), "untouched"));
 
         await ForgetUpgradeAsync(s);
         await StartAgainAsync(s);
 
-        foreach (var store in new[] { zano, asset, second })
-        {
-            Assert.True(await access.GetDecisionAsync(store.Id), store.StoreName);
-        }
-        Assert.False(await access.GetDecisionAsync(refused.Id));
-        foreach (var store in new[] { guest, disabled, off, never })
-        {
-            Assert.True(await access.GetDecisionAsync(store.Id) is null, store.StoreName);
-        }
-        Assert.Equal(new[] { disabled.Id, guest.Id }.Order(), (await NotificationsAsync(s, admin)).Select(n => n.StoreId).Order());
-
-        // It happens once. A store that comes later needs the click of an admin.
-        var later = await CreateStoreAsync(s, admin, "Later", "ZANO");
+        // It happens once. A store that comes later needs the click of an admin, and nobody is told twice.
+        await Expect("untouched", "created after the upgrade", admin.UserId);
         await StartAgainAsync(s);
-        Assert.Null(await access.GetDecisionAsync(later.Id));
+
+        var told = (await NotificationsAsync(s, admin.UserId)).Select(notification => notification.StoreId).ToList();
+        var wrong = new List<string>();
+        foreach (var (store, outcome) in expected)
+        {
+            var actual = (await access.GetDecisionAsync(store.Id), told.Count(id => id == store.Id)) switch
+            {
+                (true, 0) => "approved",
+                (false, 0) => "refused",
+                (null, 0) => "untouched",
+                (null, 1) => "waits",
+                _ => "told without a reason"
+            };
+            if (actual != outcome)
+            {
+                wrong.Add($"[{store.StoreName}] {actual} instead of {outcome}");
+            }
+        }
+        Assert.True(wrong.Count == 0, "Wrong: " + string.Join(" ", wrong));
     }
 
     [Fact]
@@ -159,6 +235,20 @@ public class ZanoStoreApprovalUpgradeTests(ITestOutputHelper helper) : ZanoInteg
         var account = s.NewAccount();
         await account.RegisterAsync(isAdmin);
         return account.UserId;
+    }
+
+    // BTCPay Server locks an account for five minutes after five wrong passwords.
+    private static async Task EnterWrongPasswordsAsync(ServerTester s, string userId)
+    {
+        using var scope = s.PayTester.ServiceProvider.CreateScope();
+        var manager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var user = await manager.FindByIdAsync(userId);
+        Assert.NotNull(user);
+        for (var i = 0; i < 5; i++)
+        {
+            await manager.AccessFailedAsync(user);
+        }
+        Assert.True(user.IsDisabledTemporarily);
     }
 
     private static async Task<StoreData> CreateStoreAsync(ServerTester s, string owner, string name, params string[] codes)

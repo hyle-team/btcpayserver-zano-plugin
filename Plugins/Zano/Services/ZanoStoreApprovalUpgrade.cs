@@ -20,9 +20,9 @@ namespace BTCPayServer.Plugins.Zano.Services;
 
 // Up to version 1.2.3 every store could use the shared wallet. Now a server admin has to approve each store.
 // This runs once, at the first start after the upgrade and before the server takes requests.
-// A store that offers Zano and that a server admin can change is approved. In 1.2.3 only such an admin could use
-// the settings page, and he sees Zano in the menu of the store. In every other store the owner can have switched
-// Zano on through the API, without an admin. These stores wait, and the admins are told.
+// A store that offers Zano is approved if server admins can change its settings and nobody else can. An admin among
+// its members is not enough: a store owner could switch Zano on through the API, and he can make an admin an owner
+// of the store without asking him. Such a store waits, and the admins are told.
 public class ZanoStoreApprovalUpgrade(
     ZanoConfiguration configuration,
     StoreRepository storeRepository,
@@ -50,23 +50,22 @@ public class ZanoStoreApprovalUpgrade(
 
             // Read everything before the first notification goes out. An error in between would repeat it at every start.
             var admins = (await userService.GetUsersWithRoles())
-                .Where(user => user.Roles.Contains(Roles.ServerAdmin) && !user.User.IsDisabled)
-                .Select(user => user.User.Id)
-                .ToHashSet();
+                .Where(user => user.Roles.Contains(Roles.ServerAdmin))
+                .ToDictionary(user => user.User.Id, user => user.User);
             var agreed = new List<StoreData>();
             var waiting = new List<StoreData>();
             foreach (var store in await storeRepository.GetStores())
             {
                 if (OffersZano(store) && await walletAccess.GetDecisionAsync(store.Id) is null)
                 {
-                    (AnAdminCanChange(store, admins) ? agreed : waiting).Add(store);
+                    (await OnlyAdminsCanChangeAsync(store, admins) ? agreed : waiting).Add(store);
                 }
             }
 
             foreach (var store in agreed)
             {
                 await walletAccess.SetApprovalAsync(store.Id, true);
-                logger.LogInformation("Store {StoreId} offered Zano before the upgrade and has a server admin as a member: approved for the shared Zano wallet", store.Id);
+                logger.LogInformation("Store {StoreId} offered Zano before the upgrade and only server admins can change its settings: approved for the shared Zano wallet", store.Id);
             }
 
             foreach (var store in waiting)
@@ -85,9 +84,29 @@ public class ZanoStoreApprovalUpgrade(
         }
     }
 
-    private bool AnAdminCanChange(StoreData store, HashSet<string> admins) =>
-        store.UserStores.Any(member => admins.Contains(member.ApplicationUserId)
-            && store.HasPolicy(member.ApplicationUserId, Policies.CanModifyStoreSettings, permissionService));
+    private async Task<bool> OnlyAdminsCanChangeAsync(StoreData store, Dictionary<string, ApplicationUser> admins)
+    {
+        // A disabled account without admin rights counts too, because its owner could use the API before.
+        var canChange = store.UserStores.Select(member => member.ApplicationUserId)
+            .Where(id => store.HasPolicy(id, Policies.CanModifyStoreSettings, permissionService))
+            .ToList();
+        if (!canChange.All(admins.ContainsKey) || !canChange.Any(id => IsActive(admins[id])))
+        {
+            return false;
+        }
+
+        // An open invitation can be accepted after the upgrade. If its role cannot be read, the store waits.
+        var change = Permission.Create(Policies.CanModifyStoreSettings, store.Id);
+        var rolesWithoutTheRight = (await storeRepository.GetStoreRoles(store.Id))
+            .Where(role => !role.ToPermissionSet(store.Id).HasPermission(change, permissionService))
+            .Select(role => role.Id)
+            .ToHashSet();
+        return (await storeRepository.GetStoreInvitations(store.Id)).All(invitation =>
+            invitation.IsExpired() || admins.ContainsKey(invitation.UserId) || rolesWithoutTheRight.Contains(invitation.RoleId));
+    }
+
+    // Wrong passwords lock an account for a few minutes. That does not make it a disabled one.
+    private static bool IsActive(ApplicationUser admin) => !admin.IsDisabled || admin.IsDisabledTemporarily;
 
     private bool OffersZano(StoreData store) =>
         store.GetPaymentMethodConfigs(onlyEnabled: true).Keys
