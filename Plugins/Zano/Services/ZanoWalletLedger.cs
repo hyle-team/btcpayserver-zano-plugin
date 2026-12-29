@@ -181,11 +181,15 @@ namespace BTCPayServer.Plugins.Zano.Services
         public long? ListedAt(string transactionId, string paymentId)
             => _payments[Key(transactionId, paymentId)].Select(p => (long?)p.BlockHeight).Max();
 
-        // Whether the wallet counts a payment now, in whatever block, that it did not count
-        // before. reason is what was said about it then.
-        public bool CountsNow(string transactionId, string paymentId, string assetId, decimal amount, Reason? reason = null)
+        // Whether the wallet counts a payment now, in whatever block.
+        public bool CountsNow(string transactionId, string paymentId, string assetId, decimal amount)
             => ListedAt(transactionId, paymentId) is { } height
-               && Ask(transactionId, paymentId, assetId, amount, height).Answer == ZanoWalletAnswer.Counted
+               && Ask(transactionId, paymentId, assetId, amount, height).Answer == ZanoWalletAnswer.Counted;
+
+        // The same for a payment that it did not count before. reason is what was said about it
+        // then.
+        public bool CountsAgain(string transactionId, string paymentId, string assetId, decimal amount, Reason? reason)
+            => CountsNow(transactionId, paymentId, assetId, amount)
                && (!WatchOnly || reason switch
                {
                    // This wallet was not asked before, so the payment is like any other one.

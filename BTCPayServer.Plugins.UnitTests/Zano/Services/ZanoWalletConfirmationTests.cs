@@ -510,17 +510,25 @@ public class ZanoWalletConfirmationTests
         }
     }
 
-    // Also while the payment needs more confirmations than it has.
-    [Fact]
-    public async Task TheCountStartsAgainForAPaymentThatIsStillConfirming()
+    // Also while the payment needs more confirmations than it has, and when the daemon says
+    // nothing about it in the same poll.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TheCountStartsAgainForAPaymentThatIsStillConfirming(bool daemonAnswers)
     {
         var (listener, invoice) = Start(Way.OutsideHistory);
         Requires(30, invoice);
         for (var i = 0; i < 3; i++)
         {
             listener.Endpoints.WalletStillLists.Clear();
+            listener.Endpoints.DaemonFailsOn.Clear();
             await listener.PollAsync(Checks - 1);
             listener.Endpoints.WalletStillLists.Add(Tx(1));
+            if (!daemonAnswers)
+            {
+                listener.Endpoints.DaemonFailsOn.Add(Tx(1));
+            }
             await listener.PollAsync(1);
         }
 

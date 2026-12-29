@@ -125,21 +125,24 @@ namespace BTCPayServer.Plugins.Zano.Services
             }
             foreach (var (ctx, invoice, payment) in perCrypto.SelectMany(ctx => ctx.ExpandedInvoices.SelectMany(i => i.ExistingPayments.Select(p => (ctx, i.Invoice, p)))))
             {
-                if (payment.Status != PaymentStatus.Settled || ctx.Handler.ParsePaymentDetails(payment.Details) is not { } details
-                    || !NeedsWallet(payment, details, now))
+                if (ctx.Handler.ParsePaymentDetails(payment.Details) is not { } details || !NeedsWallet(payment, details, now))
                 {
                     continue;
                 }
                 var assetId = ZanoOnChainPaymentMethodDetails.ResolveAssetId(ctx.Handler.Network, details.AssetId);
                 var amount = AtomicAmount(ctx.Handler, invoice, payment);
-                if (IsToldAndStillNotCounted(wallet, details, assetId, amount))
+                if (ledger.CountsNow(details.TransactionId, details.PaymentId, assetId, amount))
+                {
+                    // Also when the daemon says nothing about the payment in this poll.
+                    wallet.StartCountAgain(WorkKey(ctx.CryptoCode, invoice.Id, payment.Id));
+                }
+                if (payment.Status != PaymentStatus.Settled || IsToldAndStillNotCounted(wallet, details, assetId, amount))
                 {
                     continue;
                 }
                 var answer = ledger.Ask(details.TransactionId, details.PaymentId, assetId, amount, details.BlockHeight).Answer;
                 if (answer == ZanoWalletAnswer.Counted)
                 {
-                    wallet.StartCountAgain(WorkKey(ctx.CryptoCode, invoice.Id, payment.Id));
                     if (IsCountedInItsBlock(details) && !wallet.IsFinal(details.BlockHeight))
                     {
                         continue;
@@ -174,7 +177,7 @@ namespace BTCPayServer.Plugins.Zano.Services
         // about it any more. As soon as the wallet counts it, it goes on as usual.
         private static bool IsToldAndStillNotCounted(ZanoWalletCheck wallet, ZanoPaymentData details, string assetId, decimal amount)
             => details.NotCounted != null
-               && wallet.Ledger?.CountsNow(details.TransactionId, details.PaymentId, assetId, amount,
+               && wallet.Ledger?.CountsAgain(details.TransactionId, details.PaymentId, assetId, amount,
                    ZanoPaymentReconciliationNotification.ReasonOf(details.NotCounted)) is not true;
 
         private static bool IsToldAndStillNotCounted(ZanoWalletCheck wallet, MatchedTransfer transfer)
