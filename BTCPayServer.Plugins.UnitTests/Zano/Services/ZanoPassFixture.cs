@@ -129,6 +129,7 @@ internal static class ZanoPassFixture
                 TransactionId = Tx(n),
                 AssetId = ZanoAssets.NativeAssetId,
                 BlockHeight = AnchorHeight,
+                ConfirmationCount = recordedStatus == PaymentStatus.Settled ? 7 : 0,
                 WalletHeight = recordedStatus == PaymentStatus.Settled ? AnchorHeight : null,
                 WalletFinal = recordedStatus == PaymentStatus.Settled,
                 MissingPollCount = missingPolls,

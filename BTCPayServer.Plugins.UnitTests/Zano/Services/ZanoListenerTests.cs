@@ -592,7 +592,7 @@ namespace BTCPayServer.Plugins.UnitTests.Zano.Services
             var fresh = new ZanoPaymentData { SettledAt = now.AddHours(-1).ToUnixTimeSeconds() };
             ZanoListener.RefreshReconciliationActive(fresh, PaymentStatus.Settled, now.AddDays(-40), now);
             Assert.True(fresh.ReconciliationActive);
-            var lapsed = new ZanoPaymentData { SettledAt = now.AddDays(-5).ToUnixTimeSeconds(), BlockHeight = 100 };
+            var lapsed = new ZanoPaymentData { SettledAt = now.AddDays(-5).ToUnixTimeSeconds(), BlockHeight = 100, ConfirmationCount = 10 };
             ZanoListener.RefreshReconciliationActive(lapsed, PaymentStatus.Settled, now.AddDays(-6), now);
             Assert.False(lapsed.ReconciliationActive);
 
@@ -601,6 +601,13 @@ namespace BTCPayServer.Plugins.UnitTests.Zano.Services
             ZanoListener.RefreshReconciliationActive(waiting, PaymentStatus.Settled, now.AddDays(-6), now);
             Assert.True(waiting.ReconciliationActive);
             ZanoListener.RefreshReconciliationActive(waiting, PaymentStatus.Settled, now.AddDays(-8), now);
+            Assert.False(waiting.ReconciliationActive);
+            // The block it had was replaced. Once the wallet counts it in one, that is over.
+            waiting.BlockHeight = 100;
+            ZanoListener.RefreshReconciliationActive(waiting, PaymentStatus.Settled, now.AddDays(-6), now);
+            Assert.True(waiting.ReconciliationActive);
+            waiting.WalletHeight = 100;
+            ZanoListener.RefreshReconciliationActive(waiting, PaymentStatus.Settled, now.AddDays(-6), now);
             Assert.False(waiting.ReconciliationActive);
             // On hold it ends after 48 hours like any other.
             var held = new ZanoPaymentData { SettledAt = now.AddDays(-6).ToUnixTimeSeconds(), HeldAt = now.AddDays(-6).ToUnixTimeSeconds(), HoldAlertedAt = now.AddDays(-6).ToUnixTimeSeconds() };

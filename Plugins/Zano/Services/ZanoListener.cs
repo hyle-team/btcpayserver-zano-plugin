@@ -1678,7 +1678,7 @@ namespace BTCPayServer.Plugins.Zano.Services
         //  - inside the settlement window (SettledAt, or Created for old rows), or
         //  - counting toward the loss limit, or the next hold alert waits because of it, or
         //  - an in-flight sub-threshold miss sequence (never abandoned at the boundary), or
-        //  - settled without having been in a block, for up to a week, or
+        //  - settled without a block (see WaitsForItsBlock), for up to a week, or
         //  - the store was told that the wallet does not count it (see IsEarlyForToldPayments), or
         //  - Unaccounted and inside the recovery window.
         // A hold is not a sequence in flight: it ends with the settlement window, once the
@@ -1703,9 +1703,9 @@ namespace BTCPayServer.Plugins.Zano.Services
                 return true;
             }
             // The wallet can still say that it counts the payment, or it was accepted without
-            // confirmations and is in no block yet.
+            // confirmations and waits for its block.
             if (details.NotCounted != null
-                || (status == PaymentStatus.Settled && details.BlockHeight == 0 && details.HeldAt is null && now - created <= UnaccountedRecoveryWindow))
+                || (status == PaymentStatus.Settled && WaitsForItsBlock(details) && details.HeldAt is null && now - created <= UnaccountedRecoveryWindow))
             {
                 return true;
             }
@@ -2585,13 +2585,16 @@ namespace BTCPayServer.Plugins.Zano.Services
                 EndHold(details, invoice, UtcNow);
                 details.MissingPollCount = 0;
                 if (status == PaymentStatus.Settled
-                    && (blockHeight == 0 || (oldDetails?.BlockHeight == 0 && answer != ZanoWalletAnswer.Counted)))
+                    && (blockHeight == 0 || (WaitsForItsBlock(oldDetails) && answer != ZanoWalletAnswer.Counted)))
                 {
-                    // Back in the pool, which is enough without confirmations. The block it had
-                    // stays on record: the loss check needs to know that there was one. The first
-                    // block comes on record when the wallet counts the payment there too. Until
-                    // then it is looked after for a week (see NeedsReconciliation).
+                    // In the pool, which is enough without confirmations. The block it had stays
+                    // on record: the loss check needs to know that there was one. What the wallet
+                    // said about it does not. The next block comes on record when the wallet
+                    // counts the payment there too. Until then it is looked after for a week (see
+                    // NeedsReconciliation).
                     details.BlockHeight = oldDetails?.BlockHeight ?? 0;
+                    details.ConfirmationCount = 0;
+                    details.WalletHeight = null;
                 }
 
                 var countedLater = ApplyWalletAnswer(wallet, invoice, details, answer, status, UtcNow);
@@ -2608,7 +2611,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                     // into another block (see HasLostItsBlockAsync), and the wallet's word is
                     // stored.
                     if (alreadyExistingPayment.Status == status && (oldDetails?.MissingPollCount ?? 0) == 0
-                        && details.WalletHeight == oldDetails?.WalletHeight && !countedLater
+                        && details.WalletHeight == oldDetails?.WalletHeight && WaitsForItsBlock(details) == WaitsForItsBlock(oldDetails) && !countedLater
                         && (status == PaymentStatus.Settled ? oldDetails?.BlockHeight == details.BlockHeight : invoice.Status == InvoiceStatus.Settled))
                     {
                         if (IsBehindItsPayments(invoice))

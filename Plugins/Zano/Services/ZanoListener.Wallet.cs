@@ -107,6 +107,11 @@ namespace BTCPayServer.Plugins.Zano.Services
         private static bool IsCountedInItsBlock(ZanoPaymentData details)
             => details.BlockHeight > 0 && details.WalletHeight == details.BlockHeight;
 
+        // A settled payment that waits in the pool, or that the wallet has not counted in a block
+        // since. BlockHeight can be the block that it had before a reorganization.
+        private static bool WaitsForItsBlock(ZanoPaymentData details)
+            => details is { BlockHeight: 0 } or { ConfirmationCount: 0, WalletHeight: null };
+
         // Whether the daemon has to say in which block a settled payment is now: the wallet has not
         // counted it in the block on record, or no longer lists it there.
         private static bool IsPlacementOpen(ZanoWalletCheck wallet, PaymentEntity payment, ZanoPaymentData details, DateTimeOffset now)
@@ -293,7 +298,9 @@ namespace BTCPayServer.Plugins.Zano.Services
                 {
                     payment.Status = PaymentStatus.Processing;
                 }
+                // It has its block (see WaitsForItsBlock).
                 details.BlockHeight = blockHeight;
+                details.ConfirmationCount = Math.Max(1, details.ConfirmationCount);
                 details.WalletHeight = null;
                 details.NotCounted = new ZanoNotCounted
                 {

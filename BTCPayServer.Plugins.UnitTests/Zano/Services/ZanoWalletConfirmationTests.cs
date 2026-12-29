@@ -264,18 +264,22 @@ public class ZanoWalletConfirmationTests
 
     // Then the daemon has the block before the wallet has read it, and the wallet leaves the
     // payment out. Each poll reads the database, so what is stored after the first one matters.
+    // The payment had no block, or one that was replaced before the wallet read it.
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task AnUnconfirmedPaymentIsCheckedInItsFirstBlockAlsoAfterDays(bool counted)
+    [InlineData(0, true)]
+    [InlineData(0, false)]
+    [InlineData(AnchorHeight - 5, true)]
+    [InlineData(AnchorHeight - 5, false)]
+    public async Task AnUnconfirmedPaymentIsCheckedInItsBlockAlsoAfterDays(long blockItHad, bool counted)
     {
         var invoice = Requires(0, OfAnOlderVersion(1));
-        SetDetail(invoice, "blockHeight", 0);
+        SetDetail(invoice, "blockHeight", blockItHad);
+        SetDetail(invoice, "confirmationCount", 0);
         var listener = new PassListener(new FakeRpc { WalletReceipts = [Receipt(1, height: 0)], WalletReadUpTo = AnchorHeight - 1 }, [invoice]);
         var rpc = listener.Endpoints;
         listener.ClockOffset += TimeSpan.FromDays(3);
         await PollAsync(3);
-        Assert.Equal((0, 0), (Details(invoice).BlockHeight, listener.Updated.Count));
+        Assert.Equal((blockItHad, 0), (Details(invoice).BlockHeight, listener.Updated.Count));
 
         rpc.WalletReadUpTo = AnchorHeight;
         rpc.WalletReceipts[0].Height = AnchorHeight;
@@ -299,6 +303,38 @@ public class ZanoWalletConfirmationTests
                 await listener.PollAsync(1);
             }
         }
+    }
+
+    // Its block is replaced, and it waits in the pool for days. What the wallet said was about
+    // the old block, however deep it was.
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task ASettledPaymentThatIsBackInThePoolIsCheckedInItsNextBlock(bool countedBefore, bool counted)
+    {
+        var invoice = Requires(0, countedBefore ? Invoice(1, InvoiceStatus.Settled, PaymentStatus.Settled) : OfAnOlderVersion(1));
+        var listener = new PassListener(new FakeRpc { WalletReceipts = [Receipt(1, height: 0)] }, [invoice]);
+        var rpc = listener.Endpoints;
+        rpc.DaemonHeights[Tx(1)] = 0;
+        await listener.PollAsync(3);
+        Assert.Single(listener.Updated);
+        Assert.Equal((AnchorHeight, 0, null), (Details(invoice).BlockHeight, Details(invoice).ConfirmationCount, Details(invoice).WalletHeight));
+
+        listener.ClockOffset += TimeSpan.FromDays(3);
+        Assert.True(ZanoListener.NeedsReconciliation(PaymentStatus.Settled, Details(invoice), invoice.Payment().ReceivedTime, listener.UtcNow));
+        const long next = AnchorHeight + 2;
+        rpc.WalletReceipts[0].Height = rpc.DaemonHeights[Tx(1)] = next;
+        if (!counted)
+        {
+            rpc.WalletLeavesOut.Add(Tx(1));
+        }
+        await listener.PollAsync(Checks);
+
+        AssertStatus(counted ? PaymentStatus.Settled : PaymentStatus.Unaccounted, invoice);
+        Assert.Equal((next, counted ? next : null), (Details(invoice).BlockHeight, Details(invoice).WalletHeight));
+        Assert.Equal(counted ? 0 : 1, listener.Sent.Count);
     }
 
     // The wallet had counted the payment in a block that was ten deep, and is normally not asked
