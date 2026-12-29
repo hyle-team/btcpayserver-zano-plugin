@@ -370,7 +370,7 @@ public class ZanoLatePaymentTests
         var updates = new List<(PaymentEntity Payment, InvoiceEntity invoice)>();
 
         await listener.HandlePaymentData("ZANO", 1_000_000_000_000m, Pid(1), Tx(1), 0, 0, 0,
-            ZanoAssets.NativeAssetId, invoice, updates, TestContext.Current.CancellationToken);
+            ZanoAssets.NativeAssetId, invoice, new ZanoWalletCheck(null, new ZanoWalletMemory(), false), updates, TestContext.Current.CancellationToken);
 
         Assert.Equal(PaymentStatus.Processing, Assert.Single(updates).Payment.Status);
         Assert.Contains("ConfirmationsRegressed", updates[0].Payment.Details.ToString());

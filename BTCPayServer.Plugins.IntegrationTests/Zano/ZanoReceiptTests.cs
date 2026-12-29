@@ -38,7 +38,7 @@ public class ZanoReceiptTests(ITestOutputHelper helper) : ZanoIntegrationTestBas
 
         var receipt = await s.Server.WaitForEvent<InvoiceEvent>(
             () => listener.HandlePaymentData("ZANO", 1_000_000_000_000m, paymentId, tx,
-                1, 100, 0, ZanoAssets.NativeAssetId, before, [], TestContext.Current.CancellationToken),
+                1, 100, 0, ZanoAssets.NativeAssetId, before, ZanoProcessingReconciliationTests.WalletCounts(tx, paymentId, 100, 1_000_000_000_000m), [], TestContext.Current.CancellationToken),
             e => e.InvoiceId == id && e.Name == InvoiceEvent.ReceivedPayment);
         var after = await repository.GetInvoice(id);
 
@@ -87,7 +87,7 @@ public class ZanoReceiptTests(ITestOutputHelper helper) : ZanoIntegrationTestBas
         var tx = Guid.NewGuid().ToString("N");
         var receipt = await s.Server.WaitForEvent<InvoiceEvent>(
             () => listener.HandlePaymentData("ZANO", 1_500_000_000_000m, oldPaymentId, tx,
-                1, 100, 0, ZanoAssets.NativeAssetId, invoice, [], TestContext.Current.CancellationToken),
+                1, 100, 0, ZanoAssets.NativeAssetId, invoice, ZanoProcessingReconciliationTests.WalletCounts(tx, oldPaymentId, 100, 1_500_000_000_000m), [], TestContext.Current.CancellationToken),
             e => e.InvoiceId == id && e.Name == InvoiceEvent.ReceivedPayment);
         var after = await repository.GetInvoice(id);
         var payment = Assert.Single(after.GetPayments(false), p => p.Id == $"{tx}#{oldPaymentId}");
@@ -133,7 +133,7 @@ public class ZanoReceiptTests(ITestOutputHelper helper) : ZanoIntegrationTestBas
         invoice = await repository.GetInvoice(id);
         var updates = new List<(PaymentEntity Payment, InvoiceEntity invoice)>();
         await listener.HandlePaymentData("ZANO", 250_000_000_000m, oldPaymentId, oldTx,
-            1, 100, 0, ZanoAssets.NativeAssetId, invoice, updates, TestContext.Current.CancellationToken);
+            1, 100, 0, ZanoAssets.NativeAssetId, invoice, ZanoProcessingReconciliationTests.WalletCounts(oldTx, oldPaymentId, 100, 250_000_000_000m), updates, TestContext.Current.CancellationToken);
         Assert.Single(updates);
         var rpc = s.Server.PayTester.GetService<ZanoRpcProvider>();
         var originalClients = rpc.WalletRpcClients;
@@ -142,7 +142,7 @@ public class ZanoReceiptTests(ITestOutputHelper helper) : ZanoIntegrationTestBas
         try
         {
             await listener.HandlePaymentData("ZANO", 1_000_000_000_000m, oldPaymentId, "deferred",
-                1, 100, 0, ZanoAssets.NativeAssetId, invoice, updates, TestContext.Current.CancellationToken);
+                1, 100, 0, ZanoAssets.NativeAssetId, invoice, ZanoProcessingReconciliationTests.WalletCounts("deferred", oldPaymentId, 100, 1_000_000_000_000m), updates, TestContext.Current.CancellationToken);
             Assert.Single((await repository.GetInvoice(id)).GetPayments(false));
             Assert.Single(updates);
             var healthy = await repository.GetInvoice(healthyId);
@@ -150,7 +150,7 @@ public class ZanoReceiptTests(ITestOutputHelper helper) : ZanoIntegrationTestBas
             Assert.NotNull(healthyPrompt);
             var currentPaymentId = handler.ParsePaymentPromptDetails(healthyPrompt.Details).PaymentId;
             await listener.HandlePaymentData("ZANO", 1_000_000_000_000m, currentPaymentId, "healthy",
-                1, 100, 0, ZanoAssets.NativeAssetId, healthy, updates, TestContext.Current.CancellationToken);
+                1, 100, 0, ZanoAssets.NativeAssetId, healthy, ZanoProcessingReconciliationTests.WalletCounts("healthy", currentPaymentId, 100, 1_000_000_000_000m), updates, TestContext.Current.CancellationToken);
             Assert.Single((await repository.GetInvoice(healthyId)).GetPayments(false));
             await payments.UpdatePayments(updates.Select(p => p.Payment).ToList());
             Assert.Equal(PaymentStatus.Settled, Assert.Single((await repository.GetInvoice(id)).GetPayments(false)).Status);
@@ -159,7 +159,7 @@ public class ZanoReceiptTests(ITestOutputHelper helper) : ZanoIntegrationTestBas
             cancelled.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
                 listener.HandlePaymentData("ZANO", 1_000_000_000_000m, oldPaymentId, "cancelled",
-                    1, 100, 0, ZanoAssets.NativeAssetId, invoice, updates, cancelled.Token));
+                    1, 100, 0, ZanoAssets.NativeAssetId, invoice, ZanoProcessingReconciliationTests.WalletCounts("cancelled", oldPaymentId, 100, 1_000_000_000_000m), updates, cancelled.Token));
         }
         finally
         {

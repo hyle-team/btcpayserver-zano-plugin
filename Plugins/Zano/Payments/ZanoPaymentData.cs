@@ -14,6 +14,18 @@ namespace BTCPayServer.Plugins.Zano.Payments
         public long LockTime { get; set; } = 0;
         public string AssetId { get; set; }
 
+        // Height of the block in which the shop's wallet counted this payment. It says something
+        // only while it equals BlockHeight: in another block the wallet is asked again.
+        public long? WalletHeight { get; set; }
+
+        // The wallet counted it there when the block was deep enough to stay. From then on the
+        // wallet is not asked about this payment any more.
+        public bool WalletFinal { get; set; }
+
+        // The shop was told that its wallet does not count this payment, although it is in a
+        // block. Null again as soon as the wallet counts it.
+        public ZanoNotCounted NotCounted { get; set; }
+
         // Count of consecutive reconciliation passes where the wallet history omitted
         // this payment and the daemon's targeted get_tx_details lookup confirmed that
         // the transaction is absent from both chain and mempool. Reset when either
@@ -35,6 +47,11 @@ namespace BTCPayServer.Plugins.Zano.Payments
         // Unix seconds when the payment last became Unaccounted (a lost transaction).
         // Bounds how long an Unaccounted row stays eligible for daemon recovery.
         public long? UnaccountedAt { get; set; }
+
+        // Unix seconds when the payment last left Settled because the wallet does not count it.
+        // It counts toward the limit for such payments for a while (see ZanoListener.LossWindow),
+        // also when the wallet has counted it since.
+        public long? RefusedAt { get; set; }
 
         // Unix seconds when this settled payment was put on hold: it went missing, and so did
         // more transactions than ZanoListener.LossLimit allows. While this is set the payment is
@@ -91,14 +108,30 @@ namespace BTCPayServer.Plugins.Zano.Payments
 
     public class ZanoPendingAlert
     {
-        // "PaymentLost" | "PaymentRestored" | "ConfirmationsRegressed"
+        // Name of a ZanoPaymentReconciliationNotification.Kind.
         public string Kind { get; set; }
-        // Durable episode identifier, e.g. "L2" (loss/restore #2) or "G1" (regression #1).
+        // Durable episode identifier, e.g. "L2" (loss/restore #2), "G1" (regression #1) or
+        // "N1798468800" (not counted by the wallet, with the time).
         public string Episode { get; set; }
         public long BlockHeight { get; set; }
         public long Confirmations { get; set; }
         // Payment status right after the transition, as text.
         public string Status { get; set; }
         public long QueuedAt { get; set; }
+
+        // Only for the kind NotCounted.
+        public ZanoNotCounted NotCounted { get; set; }
+    }
+
+    public class ZanoNotCounted
+    {
+        // Unix seconds when the shop was told.
+        public long At { get; set; }
+
+        // What the wallet counts of the payment. Null: nothing.
+        public decimal? Counted { get; set; }
+
+        // Name of a ZanoPaymentReconciliationNotification.Reason. Null: not known.
+        public string Reason { get; set; }
     }
 }

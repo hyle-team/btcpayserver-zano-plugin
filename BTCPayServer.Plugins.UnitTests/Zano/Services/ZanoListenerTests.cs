@@ -592,9 +592,46 @@ namespace BTCPayServer.Plugins.UnitTests.Zano.Services
             var fresh = new ZanoPaymentData { SettledAt = now.AddHours(-1).ToUnixTimeSeconds() };
             ZanoListener.RefreshReconciliationActive(fresh, PaymentStatus.Settled, now.AddDays(-40), now);
             Assert.True(fresh.ReconciliationActive);
-            var lapsed = new ZanoPaymentData { SettledAt = now.AddDays(-5).ToUnixTimeSeconds() };
+            var lapsed = new ZanoPaymentData { SettledAt = now.AddDays(-5).ToUnixTimeSeconds(), BlockHeight = 100, ConfirmationCount = 10 };
             ZanoListener.RefreshReconciliationActive(lapsed, PaymentStatus.Settled, now.AddDays(-6), now);
             Assert.False(lapsed.ReconciliationActive);
+
+            // Accepted without confirmations and in no block yet: up to a week.
+            var waiting = new ZanoPaymentData { SettledAt = now.AddDays(-6).ToUnixTimeSeconds() };
+            ZanoListener.RefreshReconciliationActive(waiting, PaymentStatus.Settled, now.AddDays(-6), now);
+            Assert.True(waiting.ReconciliationActive);
+            ZanoListener.RefreshReconciliationActive(waiting, PaymentStatus.Settled, now.AddDays(-8), now);
+            Assert.False(waiting.ReconciliationActive);
+            // The block it had was replaced. Once the wallet counts it in one, that is over.
+            waiting.BlockHeight = 100;
+            ZanoListener.RefreshReconciliationActive(waiting, PaymentStatus.Settled, now.AddDays(-6), now);
+            Assert.True(waiting.ReconciliationActive);
+            waiting.WalletHeight = 100;
+            ZanoListener.RefreshReconciliationActive(waiting, PaymentStatus.Settled, now.AddDays(-6), now);
+            Assert.False(waiting.ReconciliationActive);
+            // On hold it ends after 48 hours like any other.
+            var held = new ZanoPaymentData { SettledAt = now.AddDays(-6).ToUnixTimeSeconds(), HeldAt = now.AddDays(-6).ToUnixTimeSeconds(), HoldAlertedAt = now.AddDays(-6).ToUnixTimeSeconds() };
+            ZanoListener.RefreshReconciliationActive(held, PaymentStatus.Settled, now.AddDays(-6), now);
+            Assert.False(held.ReconciliationActive);
+
+            // The wallet can still say that it counts the payment, however late.
+            var refused = new ZanoPaymentData { BlockHeight = 100, NotCounted = new ZanoNotCounted { At = now.AddDays(-60).ToUnixTimeSeconds() }, UnaccountedAt = now.AddDays(-60).ToUnixTimeSeconds() };
+            foreach (var status in new[] { PaymentStatus.Unaccounted, PaymentStatus.Processing, PaymentStatus.Settled })
+            {
+                ZanoListener.RefreshReconciliationActive(refused, status, now.AddDays(-60), now);
+                Assert.True(refused.ReconciliationActive);
+            }
+            refused.NotCounted = null;
+            ZanoListener.RefreshReconciliationActive(refused, PaymentStatus.Settled, now.AddDays(-60), now);
+            Assert.False(refused.ReconciliationActive);
+
+            // It counts toward the limit for an hour, so it has to be loaded.
+            refused.RefusedAt = now.AddMinutes(-59).ToUnixTimeSeconds();
+            ZanoListener.RefreshReconciliationActive(refused, PaymentStatus.Settled, now.AddDays(-60), now);
+            Assert.True(refused.ReconciliationActive);
+            refused.RefusedAt = now.AddMinutes(-61).ToUnixTimeSeconds();
+            ZanoListener.RefreshReconciliationActive(refused, PaymentStatus.Settled, now.AddDays(-60), now);
+            Assert.False(refused.ReconciliationActive);
         }
 
         // The JSONB containment predicate used by selection must match what the blob

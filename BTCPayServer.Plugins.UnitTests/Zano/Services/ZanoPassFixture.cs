@@ -129,6 +129,9 @@ internal static class ZanoPassFixture
                 TransactionId = Tx(n),
                 AssetId = ZanoAssets.NativeAssetId,
                 BlockHeight = AnchorHeight,
+                ConfirmationCount = recordedStatus == PaymentStatus.Settled ? 7 : 0,
+                WalletHeight = recordedStatus == PaymentStatus.Settled ? AnchorHeight : null,
+                WalletFinal = recordedStatus == PaymentStatus.Settled,
                 MissingPollCount = missingPolls,
                 SettledAt = recordedStatus == PaymentStatus.Settled ? DateTimeOffset.UtcNow.ToUnixTimeSeconds() : null
             }, serializer)
@@ -179,11 +182,36 @@ internal static class ZanoPassFixture
 
         public List<PaymentEntity> Updated { get; } = [];
         public List<(INotificationScope Scope, BaseNotification Notification)> Sent { get; } = [];
+        public List<(string InvoiceId, string Message)> InvoiceLog { get; } = [];
+        internal override Task AddInvoiceLogAsync(string invoiceId, string message)
+        {
+            InvoiceLog.Add((invoiceId, message));
+            return Task.CompletedTask;
+        }
         public int FailSends { get; set; }
         public int FailUpdates { get; set; }
+
+        // What the server keeps about spent outputs.
+        public Dictionary<string, string> SpentOutputs { get; set; } = [];
+        public int FailSettings { get; set; }
+        internal override Task<Dictionary<string, string>> LoadSpentOutputsAsync() => Task.FromResult(new Dictionary<string, string>(SpentOutputs));
+        internal override Task SaveSpentOutputsAsync(Dictionary<string, string> outputs)
+        {
+            if (FailSettings-- > 0)
+            {
+                throw new InvalidOperationException("database unavailable");
+            }
+            SpentOutputs = outputs;
+            return Task.CompletedTask;
+        }
         public Action? AfterSend { get; set; }
         public FakeRpc Endpoints { get; } = rpc;
+        public ILogger<ZanoListener> Log { get; } = logger;
         public InvoiceEntity[] Scanned { get; set; } = scanned;
+
+        // The invoices of the other assets. Without an entry they have those of ZANO.
+        public Dictionary<string, InvoiceEntity[]> ScannedByCode { get; } = [];
+        public Action? OnRecorded { get; set; }
 
         public List<InvoiceEntity> Database { get; } = [];
         public List<PaymentData> Recorded { get; } = [];
@@ -212,10 +240,18 @@ internal static class ZanoPassFixture
             }
         }
 
-        public Task RunAsync() => UpdateAllPaymentStatesForWalletGroupAsync(Configuration(moreAssets).GroupByWallet().Single(), TestContext.Current.CancellationToken);
+        public Task RunAsync()
+        {
+            foreach (var summary in provider.Summaries.Values)
+            {
+                // A wallet that is more than five blocks behind would stop the polls.
+                summary.WalletHeight = summary.CurrentHeight = Endpoints.WalletReadUpTo;
+            }
+            return UpdateAllPaymentStatesForWalletGroupAsync(Configuration(moreAssets).GroupByWallet().Single(), TestContext.Current.CancellationToken);
+        }
 
         internal override Task<InvoiceEntity[]> GetReconciliationInvoices(PaymentMethodId paymentMethodId, CancellationToken cancellationToken)
-            => Task.FromResult(Scanned);
+            => Task.FromResult(ScannedByCode.FirstOrDefault(s => PaymentTypes.CHAIN.GetPaymentMethodId(s.Key) == paymentMethodId).Value ?? Scanned);
 
         internal override Task<HashSet<string>> FindRecordedPaymentsAsync(string[] paymentIds, CancellationToken cancellationToken)
         {
@@ -251,15 +287,17 @@ internal static class ZanoPassFixture
             }
             Recorded.Add(payment);
 #pragma warning disable CS0618
-            Scanned.Concat(Database).FirstOrDefault(i => i.Id == payment.InvoiceDataId)?.Payments.Add(payment.GetBlob());
+            ScannedByCode.Where(s => PaymentTypes.CHAIN.GetPaymentMethodId(s.Key).ToString() == payment.PaymentMethodId).SelectMany(s => s.Value)
+                .Concat(Scanned).Concat(Database).FirstOrDefault(i => i.Id == payment.InvoiceDataId)?.Payments.Add(payment.GetBlob());
 #pragma warning restore CS0618
+            OnRecorded?.Invoke();
             // Null is core's answer for "already there": no received-payment event.
             return Task.FromResult<PaymentEntity>(null!);
         }
 
         internal override Task UpdatePaymentsAsync(List<PaymentEntity> payments)
         {
-            if (FailUpdates-- > 0)
+            if (FailUpdates-- > 0 || payments.Any(p => CannotSave.Contains(p.Id.Split('#')[0])))
             {
                 throw new InvalidOperationException("database unavailable");
             }
@@ -347,8 +385,13 @@ internal static class ZanoPassFixture
 
         public CancellationTokenSource StartBudget(TimeSpan time, CancellationToken cancellationToken)
         {
+            var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            if (time == ZanoListener.WalletCheckBudget)
+            {
+                return _walletBudget = budget;
+            }
             _timeLeft = time;
-            return _budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            return _budget = budget;
         }
 
         private void SpendTime(bool hangs, CancellationToken cancellationToken)
@@ -372,7 +415,78 @@ internal static class ZanoPassFixture
                 cancellationToken.ThrowIfCancellationRequested();
             }
         }
+        // Payments in block AnchorHeight that are older than the history window, of 1 unless
+        // WalletCounts says otherwise, in ZANO or another asset.
         public HashSet<string> WalletStillLists { get; } = [];
+        public string? StillListedAsset { get; set; }
+
+        // Wallets before 2.2.2.513.
+        public bool WalletAmountsOfAssetsMissing { get; set; }
+
+        // What the wallet makes of a transaction once it is in a block: it leaves it out, or
+        // counts another amount.
+        public HashSet<string> WalletLeavesOut { get; } = [];
+        public Dictionary<string, decimal> WalletCounts { get; } = [];
+
+        public HashSet<string> WalletPaidItself { get; } = [];
+
+        public string WalletAddress { get; set; } = "ZxWallet";
+        public bool WatchOnly { get; set; }
+
+        // The outputs a watch-only wallet lists, as (number, key, transaction, amount), and the
+        // numbers of those that are spent.
+        public List<(int Id, int Key, string Tx, decimal Amount)> WalletOutputs { get; set; } = [];
+        public HashSet<int> WalletSpent { get; } = [];
+
+        // The wallet refuses these commands, does not know them, or does not answer in time.
+        public HashSet<string> WalletFailsOn { get; } = [];
+        public HashSet<string> WalletDoesNotKnow { get; } = [];
+        public HashSet<string> WalletHangsOn { get; } = [];
+        private CancellationTokenSource? _walletBudget;
+
+        private IEnumerable<ZanoTransfer> WalletRows()
+        {
+            foreach (var row in WalletReceipts.Where(row => IsWaiting(row) || !WalletLeavesOut.Contains(row.TxHash)))
+            {
+                yield return IsWaiting(row) ? row : AsCounted(row);
+            }
+        }
+
+        private ZanoTransfer AsCounted(ZanoTransfer row) => !WalletCounts.TryGetValue(row.TxHash, out var amount)
+            ? row
+            : new()
+            {
+                TxHash = row.TxHash,
+                Height = row.Height,
+                SubtransfersByPid = row.SubtransfersByPid.Select(g => new ZanoPaymentIdGroup
+                {
+                    PaymentId = g.PaymentId,
+                    Subtransfers = g.Subtransfers.Select(s => new ZanoSubtransfer { Amount = amount, AssetId = s.AssetId, IsIncome = true }).ToList()
+                }).ToList()
+            };
+
+        private IEnumerable<ZanoTransfer> OlderRows()
+            => WalletStillLists.Where(tx => WalletReceipts.All(r => r.TxHash != tx)).Select(tx => AsCounted(Receipt(Convert.ToInt32(tx[^7..], 16), StillListedAsset)));
+
+        private object BulkPayments(List<string> ids)
+        {
+            if (ids.FirstOrDefault(id => id.Length == 0 || !id.All(char.IsAsciiHexDigit)) is { } bad)
+            {
+                return new { error = new { code = -5, message = $"invalid payment id given: '{bad}', hex-encoded string was expected" } };
+            }
+            var payments = WalletRows().Where(row => !IsWaiting(row)).Concat(OlderRows())
+                .SelectMany(row => (row.SubtransfersByPid ?? []).Where(g => ids.Contains(g.PaymentId)).Select(g => new
+                {
+                    tx_hash = row.TxHash,
+                    payment_id = g.PaymentId,
+                    block_height = row.Height,
+                    amount = g.Subtransfers.Where(s => s.AssetId == ZanoAssets.NativeAssetId).Sum(s => s.Amount),
+                    payment_subtransfers = WalletAmountsOfAssetsMissing ? null : g.Subtransfers.Where(s => s.AssetId != ZanoAssets.NativeAssetId).Select(s => new { asset_id = s.AssetId, amount = s.Amount }).ToList()
+                })).ToList();
+            // The wallet leaves out an empty list.
+            return payments.Count == 0 ? new { result = new { } } : new { result = new { payments } };
+        }
+
         public string? AddressError { get; set; }
         public Dictionary<string, int> Calls { get; } = [];
 
@@ -383,22 +497,58 @@ internal static class ZanoPassFixture
             var parameters = payload["params"]!;
             var method = payload.Value<string>("method")!;
             Calls[method] = Calls.GetValueOrDefault(method) + 1;
+            if (WalletFailsOn.Contains(method))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{ "error": { "code": -1, "message": "Unavailable" } }""") };
+            }
+            if (WalletDoesNotKnow.Contains(method))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{ "error": { "code": -32601, "message": "Method not found" } }""") };
+            }
+            if (WalletHangsOn.Contains(method))
+            {
+                _walletBudget!.Cancel();
+                cancellationToken.ThrowIfCancellationRequested();
+            }
             object body;
             switch (method)
             {
                 case "get_recent_txs_and_info2":
-                    var rows = WalletReceipts.Prepend(new() { TxHash = AnchorTx, Height = AnchorHeight }).ToLookup(IsWaiting);
+                    var rows = WalletRows().Prepend(new() { TxHash = AnchorTx, Height = AnchorHeight }).ToLookup(IsWaiting);
                     body = new { result = HistoryPage(rows[true].ToList(), rows[false].ToList(), parameters.Value<int>("offset"), parameters.Value<int>("count")) };
                     break;
-                case "get_bulk_payments":
-                    // Payments in a block, by payment ID.
-                    var ids = parameters["payment_ids"]!.Values<string>().ToHashSet();
-                    var inBlock = WalletReceipts.Where(row => !IsWaiting(row) && row.SubtransfersByPid.Any(p => ids.Contains(p.PaymentId)));
-                    body = new { result = new { payments = WalletStillLists.Union(inBlock.Select(row => row.TxHash)).Select(tx => new { tx_hash = tx }) } };
-                    break;
                 case "get_wallet_info":
+                    // The check of the wallet asks first, and the lookups when that had no answer.
+                    if (DaemonHangsOnceOn.Contains("wallet height") && _walletBudget is { IsCancellationRequested: false })
+                    {
+                        _walletBudget.Cancel();
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
                     Hang(DaemonHangsOnceOn.Remove("wallet height"), cancellationToken);
-                    body = new { result = new { current_height = WalletReadUpTo } };
+                    body = new { result = new { address = WalletAddress, current_height = WalletReadUpTo, is_whatch_only = WatchOnly } };
+                    break;
+                case "get_bulk_payments":
+                    body = BulkPayments(parameters["payment_ids"]!.Values<string>().ToList()!);
+                    break;
+                case "search_for_transactions2":
+                    // Rows in which the wallet spent something are in another list.
+                    var found = WalletRows().Where(row => !IsWaiting(row)).Concat(OlderRows())
+                        .Where(row => row.TxHash == parameters.Value<string>("tx_id") && row.Height >= parameters.Value<long>("min_height") && row.Height <= parameters.Value<long>("max_height"))
+                        .ToLookup(row => WalletPaidItself.Contains(row.TxHash));
+                    body = new { result = new { @in = found[false], @out = found[true] } };
+                    break;
+                case "get_outputs":
+                    var outputs = WalletOutputs.Select((o, i) => new
+                    {
+                        out_id = o.Id,
+                        pub_key = o.Key.ToString("x64"),
+                        tx_id = o.Tx,
+                        tx_out_index = WalletOutputs.Take(i).Count(other => other.Tx == o.Tx),
+                        spent_height = WalletSpent.Contains(o.Id) ? AnchorHeight : 0,
+                        amount = o.Amount,
+                        asset_id = ZanoAssets.NativeAssetId
+                    });
+                    body = new { result = new { outputs } };
                     break;
                 case "make_integrated_address":
                     if (AddressError != null)
@@ -408,6 +558,10 @@ internal static class ZanoPassFixture
                     }
                     var paymentId = parameters.Value<string>("payment_id")!;
                     body = new { result = new { integrated_address = Address(paymentId), payment_id = paymentId } };
+                    break;
+                case "get_asset_info":
+                    // The made-up assets have the 12 decimals of their networks.
+                    body = new { result = new { status = "OK", asset_descriptor = new { decimal_point = 12 } } };
                     break;
                 case "get_tx_details":
                     var hash = parameters.Value<string>("tx_hash")!;
