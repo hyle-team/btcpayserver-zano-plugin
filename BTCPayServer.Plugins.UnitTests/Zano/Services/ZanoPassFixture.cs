@@ -559,6 +559,10 @@ internal static class ZanoPassFixture
                     var paymentId = parameters.Value<string>("payment_id")!;
                     body = new { result = new { integrated_address = Address(paymentId), payment_id = paymentId } };
                     break;
+                case "get_asset_info":
+                    // The made-up assets have the 12 decimals of their networks.
+                    body = new { result = new { status = "OK", asset_descriptor = new { decimal_point = 12 } } };
+                    break;
                 case "get_tx_details":
                     var hash = parameters.Value<string>("tx_hash")!;
                     DaemonLookups[hash] = DaemonLookups.GetValueOrDefault(hash) + 1;
