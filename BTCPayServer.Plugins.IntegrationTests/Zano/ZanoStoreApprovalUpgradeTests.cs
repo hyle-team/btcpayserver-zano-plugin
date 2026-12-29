@@ -60,6 +60,7 @@ public class ZanoStoreApprovalUpgradeTests(ITestOutputHelper helper) : ZanoInteg
         other.SetPaymentMethodConfig(PaymentTypes.CHAIN.GetPaymentMethodId("BTC"), new JObject());
         await s.PayTester.StoreRepository.UpdateStore(other);
         await SwitchOffAsync(s, await CreateStoreAsync(s, owner, "Switched off", "ZANO"));
+        await s.PayTester.StoreRepository.RemoveStore((await CreateStoreAsync(s, owner, "Deleted by its owner", "ZANO")).Id, owner);
         var access = s.PayTester.GetService<ZanoStoreWalletAccess>();
         await access.SetApprovalAsync((await CreateStoreAsync(s, owner, "Approved", "ZANO")).Id, true);
         await access.SetApprovalAsync((await CreateStoreAsync(s, owner, "Approval taken away", "ZANO")).Id, false);
@@ -149,7 +150,7 @@ public class ZanoStoreApprovalUpgradeTests(ITestOutputHelper helper) : ZanoInteg
         }
 
         await Expect("approved", "owned by an admin", admin.UserId);
-        await Expect("approved", "owned by an admin, with an employee", admin.UserId, user.UserId, StoreRoleId.Employee);
+        await Expect("approved and told", "owned by an admin, with an employee", admin.UserId, user.UserId, StoreRoleId.Employee);
         await Expect("approved", "owned by an admin and a disabled admin", admin.UserId, disabledAdmin, StoreRoleId.Owner);
         await Expect("approved", "owned by an admin who entered wrong passwords", forgetfulAdmin);
         await ExpectInvited("approved", "an employee is invited", user.UserId, StoreRoleId.Employee);
@@ -184,7 +185,7 @@ public class ZanoStoreApprovalUpgradeTests(ITestOutputHelper helper) : ZanoInteg
         await MakeAdminAnOwner(await Expect("waits", "owned by a user who made an admin an owner", user.UserId));
 
         // This owner has given his store away: only the admin can change it now.
-        var given = await MakeAdminAnOwner(await Expect("approved", "given to an admin, the former owner is a manager", user.UserId));
+        var given = await MakeAdminAnOwner(await Expect("approved and told", "given to an admin, the former owner is a manager", user.UserId));
         await ownerClient.UpdateStoreUser(given.Id, user.UserId, new StoreUserDataRequest { StoreRole = "Manager" }, token);
 
         await access.SetApprovalAsync((await Expect("refused", "approval taken away", admin.UserId)).Id, false);
@@ -198,16 +199,17 @@ public class ZanoStoreApprovalUpgradeTests(ITestOutputHelper helper) : ZanoInteg
         await Expect("untouched", "created after the upgrade", admin.UserId);
         await StartAgainAsync(s);
 
-        var told = (await NotificationsAsync(s, admin.UserId)).Select(notification => notification.StoreId).ToList();
+        var told = (await NotificationsAsync(s, admin.UserId)).ToLookup(n => n.StoreId, n => n.Body.StartsWith("Zano stays on") ? "stays" : "waits");
         var wrong = new List<string>();
         foreach (var (store, outcome) in expected)
         {
-            var actual = (await access.GetDecisionAsync(store.Id), told.Count(id => id == store.Id)) switch
+            var actual = (await access.GetDecisionAsync(store.Id), told[store.Id].ToArray()) switch
             {
-                (true, 0) => "approved",
-                (false, 0) => "refused",
-                (null, 0) => "untouched",
-                (null, 1) => "waits",
+                (true, []) => "approved",
+                (true, ["stays"]) => "approved and told",
+                (false, []) => "refused",
+                (null, []) => "untouched",
+                (null, ["waits"]) => "waits",
                 _ => "told without a reason"
             };
             if (actual != outcome)

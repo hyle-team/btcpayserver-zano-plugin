@@ -57,7 +57,8 @@ public class ZanoStoreApprovalUpgrade(
             var waiting = new List<StoreData>();
             foreach (var store in await storeRepository.GetStores())
             {
-                if (OffersZano(store) && await walletAccess.GetDecisionAsync(store.Id) is null)
+                // BTCPay Server keeps a store that its owner has deleted, only without members.
+                if (store.UserStores.Count > 0 && OffersZano(store) && await walletAccess.GetDecisionAsync(store.Id) is null)
                 {
                     (await OnlyAdminsCanChangeAsync(store, admins) ? agreed : waiting).Add(store);
                 }
@@ -69,10 +70,19 @@ public class ZanoStoreApprovalUpgrade(
                 logger.LogInformation("Store {StoreId} offered Zano before the upgrade and only server admins can change its settings: approved for the shared Zano wallet", store.Id);
             }
 
+            // In a store with other members, one of them may have been its owner and have switched Zano on.
+            // So an admin should know that it stays on. A store of admins alone needs no message.
+            foreach (var store in agreed.Where(store => !store.UserStores.All(member => admins.ContainsKey(member.ApplicationUserId))))
+            {
+                await notificationSender.SendNotification(new AdminScope(),
+                    new ZanoStoreApprovalNotification { StoreId = store.Id, StoreName = store.StoreName, Approved = true });
+            }
+
             foreach (var store in waiting)
             {
                 await notificationSender.SendNotification(new AdminScope(),
                     new ZanoStoreApprovalNotification { StoreId = store.Id, StoreName = store.StoreName });
+                logger.LogInformation("Store {StoreId} offered Zano before the upgrade and waits for the approval of a server admin", store.Id);
             }
 
             // Also when no store waits: whoever sets up Zano from now on reads about the approval on its page.
