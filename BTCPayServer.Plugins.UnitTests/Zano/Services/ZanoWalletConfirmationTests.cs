@@ -339,11 +339,14 @@ public class ZanoWalletConfirmationTests
 
     // The wallet had counted the payment in a block that was ten deep, and is normally not asked
     // about it any more. Then the payment is lost, comes back without a block, and settles from
-    // there. The next block is a new question, also days later.
+    // there. The next block is a new question, also days later, and also when the wallet has not
+    // listed the payment in between.
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task ALostPaymentThatComesBackIsCheckedInItsNextBlock(bool counted)
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task ALostPaymentThatComesBackIsCheckedInItsNextBlock(bool listedInThePool, bool counted)
     {
         var invoice = Requires(0, Invoice(1, InvoiceStatus.Settled, PaymentStatus.Settled));
         Assert.True(Details(invoice).WalletFinal);
@@ -351,7 +354,12 @@ public class ZanoWalletConfirmationTests
         var rpc = listener.Endpoints;
         await listener.PollAsync(Checks);
         AssertStatus(PaymentStatus.Unaccounted, invoice);
-        rpc.WalletReceipts.Add(Receipt(1, height: 0));
+        var receipt = Receipt(1, height: 0);
+        if (listedInThePool)
+        {
+            rpc.WalletReceipts.Add(receipt);
+        }
+        rpc.DaemonKnows.Add(Tx(1));
         rpc.DaemonHeights[Tx(1)] = 0;
         await listener.PollAsync(1);
         AssertStatus(PaymentStatus.Settled, invoice);
@@ -359,7 +367,11 @@ public class ZanoWalletConfirmationTests
         Assert.True(ZanoListener.NeedsReconciliation(PaymentStatus.Settled, Details(invoice), invoice.Payment().ReceivedTime, listener.UtcNow));
 
         const long next = AnchorHeight + 2;
-        rpc.WalletReceipts[0].Height = rpc.DaemonHeights[Tx(1)] = next;
+        receipt.Height = rpc.DaemonHeights[Tx(1)] = next;
+        if (!listedInThePool)
+        {
+            rpc.WalletReceipts.Add(receipt);
+        }
         if (!counted)
         {
             rpc.WalletLeavesOut.Add(Tx(1));
@@ -1687,11 +1699,20 @@ public class ZanoWalletConfirmationTests
     }
 
     // The shop knows about these payments, and their invoices are closed. That can stay so for
-    // years. The other transfers in the wallet fill three pages.
-    [Fact]
-    public async Task RefusedPaymentsAloneAreLookedAtEveryTenMinutes()
+    // years. The other transfers in the wallet fill three pages. One payment too many for the
+    // limit stays Settled. If it had settled from the pool, it had no confirmation on record.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RefusedPaymentsAloneAreLookedAtEveryTenMinutes(bool settledFromThePool)
     {
         var refused = Enumerable.Range(1, ZanoListener.LossLimit + 1).Select(OfAnOlderVersion).Append(Invoice(9, InvoiceStatus.Invalid, PaymentStatus.Processing)).ToArray();
+        foreach (var invoice in refused.Where(_ => settledFromThePool))
+        {
+            Requires(0, invoice);
+            SetDetail(invoice, "blockHeight", 0);
+            SetDetail(invoice, "confirmationCount", 0);
+        }
         var rpc = new FakeRpc { WalletReceipts = Enumerable.Range(100, 500).Select(n => Receipt(n)).ToList() };
         var listener = new PassListener(rpc, refused);
         rpc.DaemonKnows.UnionWith(refused.Select(TxOf));
