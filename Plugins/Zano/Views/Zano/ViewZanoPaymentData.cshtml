@@ -22,8 +22,11 @@
 
 		var confReq = ZanoListener.ConfirmationsRequired(onChainPaymentData, payment.InvoiceEntity.SpeedPolicy);
 		m.NoLongerCounted = !payment.Accounted;
+		m.NotCountedByWallet = payment.Accounted && onChainPaymentData.NotCounted != null;
 		m.Confirmations = m.NoLongerCounted
             ? "No longer counted"
+            : m.NotCountedByWallet
+            ? "Not counted by the wallet"
             : confReq == 0
             ? "No confirmations required"
             : $"{Math.Min(confReq, onChainPaymentData.ConfirmationCount)} / {confReq}";
@@ -62,7 +65,7 @@
                     @* The line through the row leaves out an inline block, so the words stay readable. *@
                     <td class="text-end"><span class="@(payment.NoLongerCounted ? "d-inline-block" : null)">@payment.Confirmations</span></td>
                     <td class="payment-value text-end text-nowrap">
-                        <span data-sensitive class="@(payment.NoLongerCounted ? null : "text-success")">@DisplayFormatter.Currency(payment.Amount, payment.Currency)</span>
+                        <span data-sensitive class="@(payment.NoLongerCounted || payment.NotCountedByWallet ? null : "text-success")">@DisplayFormatter.Currency(payment.Amount, payment.Currency)</span>
                     </td>
                 </tr>
             }

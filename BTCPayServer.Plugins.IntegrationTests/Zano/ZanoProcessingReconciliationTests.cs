@@ -69,8 +69,8 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
         Assert.Equal(InvoiceStatus.Settled, after.Status);
     }
 
-    // The table on the page of the invoice shows confirmations as for a good payment. So the
-    // page says above it what the store and the log of the invoice are told.
+    // The table on the page of the invoice only says that the wallet does not count the payment.
+    // Above it the page says what the store and the log of the invoice are told.
     [Fact]
     public async Task ThePageOfTheInvoiceNamesAPaymentThatTheWalletDoesNotCount()
     {
@@ -80,8 +80,11 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
         var token = TestContext.Current.CancellationToken;
         var repository = s.Server.PayTester.InvoiceRepository;
         var notices = s.Page.Locator(".zano-not-counted");
+        var rows = s.Page.Locator("section:has(> h5:text-is('Zano Payments')) tbody");
+        const string notCounted = "Not counted by the wallet";
         await s.GoToUrl($"/invoices/{state.Invoice.Id}");
         Assert.Equal(0, await notices.CountAsync());
+        Assert.DoesNotContain(notCounted, await rows.InnerTextAsync(), StringComparison.Ordinal);
 
         for (var poll = 0; poll < ZanoWalletCheck.PollsToBeSure; poll++)
         {
@@ -95,6 +98,7 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
         var notice = await notices.BoundingBoxAsync();
         var table = await s.Page.Locator("section:has(> .zano-not-counted) table").BoundingBoxAsync();
         Assert.True(notice!.Y + notice.Height <= table!.Y);
+        Assert.Contains(notCounted, await rows.InnerTextAsync(), StringComparison.Ordinal);
         var told = $"The connected wallet does not count the Zano payment of 1 ZANO on invoice {state.Invoice.Id} {tx}, although it is in a block. The invoice is ";
         Assert.Contains(await repository.GetInvoiceLogs(state.Invoice.Id), log => log.Severity == InvoiceEventData.EventSeverity.Warning && log.Message.StartsWith(told, StringComparison.Ordinal));
         await s.GoToUrl("/notifications");
@@ -104,6 +108,7 @@ public class ZanoProcessingReconciliationTests(ITestOutputHelper helper) : ZanoI
         await state.Listener.UpdateAllPaymentStatesForWalletGroupAsync(Group(s), token);
         await s.GoToUrl($"/invoices/{state.Invoice.Id}");
         Assert.Equal(0, await notices.CountAsync());
+        Assert.DoesNotContain(notCounted, await rows.InnerTextAsync(), StringComparison.Ordinal);
         Assert.Equal(PaymentStatus.Settled, Assert.Single((await repository.GetInvoice(state.Invoice.Id)).GetPayments(false)).Status);
     }
 

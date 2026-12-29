@@ -16,5 +16,7 @@ namespace BTCPayServer.Plugins.Zano.ViewModels
         public string Currency { get; set; }
         // The payment was recorded and does not count toward the invoice any more.
         public bool NoLongerCounted { get; set; }
+        // It counts toward the invoice, but the wallet of the shop does not count it.
+        public bool NotCountedByWallet { get; set; }
     }
 }
