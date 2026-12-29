@@ -289,7 +289,7 @@ public class ZanoAssetDecimalsTests
 
         await PollAsync("tx");
         const string text = "The payment tx of 0.003 ZANOUSDX does not settle, because this invoice was made with 2 decimals for the asset and the Zano chain says 4. " +
-                            "Check in the wallet that the payment is confirmed and the amount is right, then mark the invoice as settled or invalid by hand.";
+                            "Check in the wallet that can spend whether the payment is confirmed and the amount is right, then mark the invoice as settled or invalid by hand.";
         Assert.Equal(("invoice", text), Assert.Single(listener.InvoiceLog));
         Assert.Contains(text, Assert.Single(listener.Warnings));
         var notification = Assert.Single(listener.Notifications);
@@ -307,8 +307,8 @@ public class ZanoAssetDecimalsTests
 
     // BTCPay has no button for an invoice that is settled.
     [Theory]
-    [InlineData(InvoiceStatus.Expired, "Check in the wallet that the payment is confirmed and the amount is right, then mark the invoice as settled or invalid by hand.")]
-    [InlineData(InvoiceStatus.Settled, "the Zano chain says 4. Check the payment in the wallet.")]
+    [InlineData(InvoiceStatus.Expired, "Check in the wallet that can spend whether the payment is confirmed and the amount is right, then mark the invoice as settled or invalid by hand.")]
+    [InlineData(InvoiceStatus.Settled, "the Zano chain says 4. Check the payment in the wallet that can spend.")]
     public async Task TheStoreReadsWhatItCanDo(InvoiceStatus status, string expected)
     {
         using var node = new FakeNode { Assets = { [AssetId] = Found(4) } };
@@ -457,15 +457,16 @@ public class ZanoAssetDecimalsTests
     }
 
     [Theory]
-    [InlineData(4, "BTCPAY_ZANO_EXTRA_ASSETS gives it 2 decimals, the Zano chain says 4. Write 4 into the list and restart BTCPay Server.")]
-    [InlineData(30, "BTCPAY_ZANO_EXTRA_ASSETS gives it 2 decimals, the Zano chain says 30. The plugin supports at most 18, so remove the asset from the list.")]
-    public async Task TheAdminReadsBothNumbersAndWhatToDo(int onChain, string expected)
+    [InlineData(2, 4, "gives it 2 decimals, the Zano chain says 4. Write 4 into the list and restart BTCPay Server. If the asset was already in use, its payments counted too much: compare its settled invoices with the wallet.")]
+    [InlineData(6, 4, "gives it 6 decimals, the Zano chain says 4. Write 4 into the list and restart BTCPay Server. If the asset was already in use, its payments counted too little: compare its expired invoices with the wallet.")]
+    [InlineData(2, 30, "gives it 2 decimals, the Zano chain says 30. The plugin supports at most 18, so remove the asset from the list.")]
+    public async Task TheAdminReadsBothNumbersAndWhatToDo(int listed, int onChain, string expected)
     {
         using var node = new FakeNode { Assets = { [AssetId] = Found(onChain) } };
-        var rpc = Rpc(node, listed: 2);
+        var rpc = Rpc(node, listed);
         await rpc.UpdateSummary(Code);
 
-        var text = ZanoAssetTexts.ForAdmin(Asset(2), rpc.Assets);
+        var text = ZanoAssetTexts.ForAdmin(Asset(listed), rpc.Assets);
 
         Assert.StartsWith("ZANOUSDX is switched off: ", text);
         Assert.Contains(expected, text);

@@ -18,7 +18,8 @@ namespace BTCPayServer.Plugins.Zano.Services
                 (assets.DecimalsOf(asset.AssetId) <= MostDecimals
                     ? $"Write {assets.DecimalsOf(asset.AssetId)} into the list and restart BTCPay Server. "
                     : $"The plugin supports at most {MostDecimals}, so remove the asset from the list. ") +
-                $"If the asset was already in use, compare its paid invoices with the wallet. Asset ID: {asset.AssetId}",
+                $"If the asset was already in use, its payments counted {(asset.Divisibility < assets.DecimalsOf(asset.AssetId) ? "too much: compare its settled" : "too little: compare its expired")} invoices with the wallet. " +
+                $"Asset ID: {asset.AssetId}",
             ZanoAssetState.NotFound =>
                 $"{asset.CryptoCode} is switched off: the Zano node does not know its asset ID. Check the ID in BTCPAY_ZANO_EXTRA_ASSETS, and that BTCPAY_ZANO_DAEMON_URI leads to a node of the right network. " +
                 $"A new asset is found without a restart, as soon as its registration is in a block. Asset ID: {asset.AssetId}",
@@ -50,8 +51,8 @@ namespace BTCPayServer.Plugins.Zano.Services
         }
 
         public static string WhatToDo(bool canMark) => canMark
-            ? "Check in the wallet that the payment is confirmed and the amount is right, then mark the invoice as settled or invalid by hand."
-            : "Check the payment in the wallet.";
+            ? "Check in the wallet that can spend whether the payment is confirmed and the amount is right, then mark the invoice as settled or invalid by hand."
+            : "Check the payment in the wallet that can spend.";
 
         public static string Short(string txId) => txId.Length > 12 ? $"{txId[..8]}…{txId[^4..]}" : txId;
     }

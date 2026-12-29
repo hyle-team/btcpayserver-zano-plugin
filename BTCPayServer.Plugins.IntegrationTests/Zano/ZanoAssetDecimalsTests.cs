@@ -102,7 +102,7 @@ public class ZanoAssetDecimalsTests(ITestOutputHelper helper) : ZanoIntegrationT
         await PollTwiceAsync();
         Assert.Empty(await PaymentsAsync(unpaid.Id));
         var text = $" of 0.0123 {Code} does not settle, because this invoice was made with 2 decimals for the asset and the Zano chain says 4. " +
-                   "Check in the wallet that the payment is confirmed and the amount is right, then mark the invoice as settled or invalid by hand.";
+                   "Check in the wallet that can spend whether the payment is confirmed and the amount is right, then mark the invoice as settled or invalid by hand.";
         Assert.Equal($"The payment {second}{text}", Assert.Single(await WarningsAsync(unpaid.Id)));
 
         // The store has one notification for each of the two. A new listener, as after a restart, repeats nothing.
