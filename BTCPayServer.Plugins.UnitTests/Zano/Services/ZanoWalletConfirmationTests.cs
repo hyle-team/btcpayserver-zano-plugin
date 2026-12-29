@@ -339,7 +339,7 @@ public class ZanoWalletConfirmationTests
 
     // The wallet had counted the payment in a block that was ten deep, and is normally not asked
     // about it any more. Then the payment is lost, comes back without a block, and settles from
-    // there. The next block is a new question.
+    // there. The next block is a new question, also days later.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -355,6 +355,8 @@ public class ZanoWalletConfirmationTests
         rpc.DaemonHeights[Tx(1)] = 0;
         await listener.PollAsync(1);
         AssertStatus(PaymentStatus.Settled, invoice);
+        listener.ClockOffset += TimeSpan.FromDays(3);
+        Assert.True(ZanoListener.NeedsReconciliation(PaymentStatus.Settled, Details(invoice), invoice.Payment().ReceivedTime, listener.UtcNow));
 
         const long next = AnchorHeight + 2;
         rpc.WalletReceipts[0].Height = rpc.DaemonHeights[Tx(1)] = next;
