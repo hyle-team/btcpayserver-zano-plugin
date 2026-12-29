@@ -21,7 +21,10 @@
 		m.Amount = payment.Value.ToString(CultureInfo.InvariantCulture);
 
 		var confReq = ZanoListener.ConfirmationsRequired(onChainPaymentData, payment.InvoiceEntity.SpeedPolicy);
-		m.Confirmations = confReq == 0
+		m.NoLongerCounted = !payment.Accounted;
+		m.Confirmations = m.NoLongerCounted
+            ? "No longer counted"
+            : confReq == 0
             ? "No confirmations required"
             : $"{Math.Min(confReq, onChainPaymentData.ConfirmationCount)} / {confReq}";
 
@@ -52,13 +55,14 @@
             <tbody>
             @foreach (var payment in payments)
             {
-                <tr >
+                <tr style="@(payment.NoLongerCounted ? "text-decoration: line-through" : null)">
                     <td>@payment.PaymentMethodId</td>
                     <td><vc:truncate-center text="@payment.DepositAddress" classes="truncate-center-id" /></td>
                     <td><vc:truncate-center text="@payment.TransactionId" link="@payment.TransactionLink" classes="truncate-center-id" /></td>
-                    <td class="text-end">@payment.Confirmations</td>
+                    @* The line through the row leaves out an inline block, so the words stay readable. *@
+                    <td class="text-end"><span class="@(payment.NoLongerCounted ? "d-inline-block" : null)">@payment.Confirmations</span></td>
                     <td class="payment-value text-end text-nowrap">
-                        <span data-sensitive class="text-success">@DisplayFormatter.Currency(payment.Amount, payment.Currency)</span>
+                        <span data-sensitive class="@(payment.NoLongerCounted ? null : "text-success")">@DisplayFormatter.Currency(payment.Amount, payment.Currency)</span>
                     </td>
                 </tr>
             }
