@@ -143,6 +143,29 @@ public class ZanoReorganizationTests
         AssertStatus(PaymentStatus.Processing, invoice);
     }
 
+    // The database fails twice in the poll that takes the confirmations away: first for the new
+    // state, then for the mark that the alert was sent. The next poll finds the old state and
+    // tries again.
+    [Fact]
+    public async Task AnAlertIsSentOnceWhenTheDatabaseFails()
+    {
+        var (listener, invoice) = Settled(10);
+        MineAgain(listener, 1);
+        await listener.PollAsync(Checks - 1);
+        var saved = invoice.Payment().Details.DeepClone();
+
+        listener.FailUpdates = 2;
+        await listener.PollAsync(1);
+        AssertStatus(PaymentStatus.Processing, invoice);
+        Assert.Empty(listener.Updated);
+        (invoice.Payment().Status, invoice.Payment().Details, listener.FailUpdates) = (PaymentStatus.Settled, saved, 0);
+        await listener.PollAsync(1);
+
+        AssertStatus(PaymentStatus.Processing, invoice);
+        await listener.PollAsync(3);
+        Assert.Single(listener.Sent);
+    }
+
     // An open invoice: BTCPay counts the payment as unconfirmed again, and nobody is alerted.
     [Fact]
     public async Task AReplacedBlockOnAnOpenInvoiceIsNoAlert()
