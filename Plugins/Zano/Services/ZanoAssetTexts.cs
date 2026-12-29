@@ -51,8 +51,12 @@ namespace BTCPayServer.Plugins.Zano.Services
         }
 
         public static string WhatToDo(bool canMark) => canMark
-            ? "Check in the wallet that can spend whether the payment is confirmed and the amount is right, then mark the invoice as settled or invalid by hand."
-            : "Check the payment in the wallet that can spend.";
+            ? "Check in the wallet that can spend whether the payment is confirmed and the amount is right, or ask the server admin to do it. Then mark the invoice as settled or invalid by hand."
+            : "Check the payment in the wallet that can spend, or ask the server admin to do it.";
+
+        // For the page of an invoice, next to its payments.
+        public static string ForTable(string cryptoCode, int saved, int onChain) =>
+            $"{cryptoCode}: this invoice was made with {saved} decimals, the Zano chain says {onChain}. The amounts in the table are wrong.";
 
         public static string Short(string txId) => txId.Length > 12 ? $"{txId[..8]}…{txId[^4..]}" : txId;
     }

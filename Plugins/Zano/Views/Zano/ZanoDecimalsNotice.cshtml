@@ -1,0 +1,15 @@
+@using BTCPayServer.Plugins.Zano.Payments
+@using BTCPayServer.Plugins.Zano.Services
+@using BTCPayServer.Services.Invoices
+@inject PaymentMethodHandlerDictionary handlers
+@inject ZanoRpcProvider ZanoRpcProvider
+@model BTCPayServer.Models.InvoicingModels.InvoiceDetailsModel
+
+@foreach (var problem in Model.Payments
+    .Select(payment => handlers.TryGetValue(payment.PaymentMethodId, out var h) && h is ZanoPaymentMethodHandler handler
+        ? ZanoListener.AmountProblem(handler, payment, ZanoRpcProvider.Assets)
+        : null)
+    .Where(problem => problem != null).Distinct())
+{
+    <div class="alert alert-warning zano-wrong-decimals" role="alert">@problem</div>
+}

@@ -70,7 +70,7 @@ With a wrong number, payments would count ten, a hundred or more times too much 
 
 - If the number in the list is wrong or the node does not know the asset ID, new invoices do not offer the asset. ZANO and the other assets are not affected. The server log and **Store Settings > Zano assets** say what is wrong. Correct the list and restart BTCPay Server, nothing else is needed.
 - If the node does not answer the question, new invoices do not offer the asset either. BTCPay Server asks again every minute.
-- An open invoice keeps the number it was made with. If that number is wrong, its payments are not counted. The store gets a notification for each of them, with the true amount. Check the payment in the wallet, then mark the invoice by hand.
+- An open invoice keeps the number it was made with. If that number is wrong, its payments are not counted. The store gets a notification for each of them, with the true amount. Check the payment in the wallet that can spend, or ask the server admin to do it. Then mark the invoice by hand.
 
 ### Notes & limits
 

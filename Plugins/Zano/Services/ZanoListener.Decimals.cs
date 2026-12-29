@@ -73,8 +73,12 @@ namespace BTCPayServer.Plugins.Zano.Services
             }
             if (state == ZanoAssetState.WrongDecimals)
             {
-                await TellStoreOnceAsync(invoice, txId, ZanoAssetTexts.ForPayment(txId, atomicAmount, network.CryptoCode, saved,
-                    _zanoRpcProvider.Assets.DecimalsOf(assetId).GetValueOrDefault()));
+                var told = await TellStoreOnceAsync(invoice, txId, ZanoAssetTexts.ForPayment(txId, atomicAmount, network.CryptoCode, saved,
+                    _zanoRpcProvider.Assets.DecimalsOf(assetId).GetValueOrDefault()), cancellationToken);
+                if (!told)
+                {
+                    return true;
+                }
             }
             else
             {
@@ -86,22 +90,33 @@ namespace BTCPayServer.Plugins.Zano.Services
         }
 
         // The log of the invoice keeps what was said, so a restart does not repeat it. The notification
-        // goes along because nobody opens an invoice that looks unpaid.
-        private async Task TellStoreOnceAsync(InvoiceEntity invoice, string txId, string problem)
+        // goes along because nobody opens an invoice that looks unpaid. False if the store could not be
+        // told: the other payments go on, and the next poll tries again.
+        private async Task<bool> TellStoreOnceAsync(InvoiceEntity invoice, string txId, string problem, CancellationToken cancellationToken)
         {
-            if ((await ReadInvoiceLogAsync(invoice.Id)).Any(line => line?.StartsWith(problem, StringComparison.Ordinal) == true))
+            try
             {
-                return;
-            }
+                if ((await ReadInvoiceLogAsync(invoice.Id)).Any(line => line?.StartsWith(problem, StringComparison.Ordinal) == true))
+                {
+                    return true;
+                }
 
-            var text = $"{problem} {ZanoAssetTexts.WhatToDo(invoice.GetInvoiceState().CanMarkComplete())}";
-            _logger.LogWarning("Invoice {InvoiceId}, store {StoreId}: {Problem}", invoice.Id, invoice.StoreId, text);
-            await TellStoreAsync(text, new ZanoPaymentNotCreditedNotification
+                var text = $"{problem} {ZanoAssetTexts.WhatToDo(invoice.GetInvoiceState().CanMarkComplete())}";
+                await TellStoreAsync(text, new ZanoPaymentNotCreditedNotification
+                {
+                    StoreId = invoice.StoreId,
+                    InvoiceId = invoice.Id,
+                    Text = $"Invoice {invoice.Id}: {text.Replace(txId, ZanoAssetTexts.Short(txId))}"
+                });
+                _logger.LogWarning("Invoice {InvoiceId}, store {StoreId}: {Problem}", invoice.Id, invoice.StoreId, text);
+                return true;
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                StoreId = invoice.StoreId,
-                InvoiceId = invoice.Id,
-                Text = $"Invoice {invoice.Id}: {text.Replace(txId, ZanoAssetTexts.Short(txId))}"
-            });
+                _logger.LogError(ex, "Invoice {InvoiceId}, store {StoreId}: {Problem} The store could not be told, the next poll tries again",
+                    invoice.Id, invoice.StoreId, problem);
+                return false;
+            }
         }
 
         // Once the store was told about a payment, nothing has to be asked about it any more. It is
@@ -123,6 +138,17 @@ namespace BTCPayServer.Plugins.Zano.Services
         internal IEnumerable<PaymentEntity> LeaveOutHeldBack(ZanoPaymentMethodHandler handler, List<PaymentEntity> recorded)
             => _heldBack.IsEmpty ? recorded : recorded.Where(payment => handler.ParsePaymentDetails(payment.Details) is not { } details
                 || !IsLeftToTheStore(details.TransactionId, details.PaymentId, AssetIdOf(handler, details))).ToList();
+
+        // For the page of an invoice, which shows the recorded amounts. Null if they are right, or if the
+        // node has not said the number yet.
+        internal static string AmountProblem(ZanoPaymentMethodHandler handler, PaymentEntity payment, ZanoAssetCheck assets)
+        {
+            var saved = SavedDecimals(handler, payment.InvoiceEntity);
+            var assetId = AssetIdOf(handler, handler.ParsePaymentDetails(payment.Details));
+            return assets.StateOf(handler.Network, assetId, saved) == ZanoAssetState.WrongDecimals
+                ? ZanoAssetTexts.ForTable(handler.Network.CryptoCode, saved, assets.DecimalsOf(assetId).GetValueOrDefault())
+                : null;
+        }
 
         private static string AssetIdOf(ZanoPaymentMethodHandler handler, ZanoPaymentData details)
             => ZanoOnChainPaymentMethodDetails.ResolveAssetId(handler.Network, details.AssetId) ?? handler.Network.AssetId;

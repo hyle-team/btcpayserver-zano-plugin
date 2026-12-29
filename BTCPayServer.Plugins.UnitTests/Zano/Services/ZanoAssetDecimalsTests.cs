@@ -81,6 +81,7 @@ public class ZanoAssetDecimalsTests
 
         await rpc.UpdateSummary(Code);
         Assert.Equal(ZanoAssetState.Unchecked, StateOf(rpc));
+        Assert.Equal(1, node.Asked(AssetId));
 
         node.Assets[AssetId] = Found(4);
         Clock(rpc).Now += TimeSpan.FromMinutes(1);
@@ -289,7 +290,7 @@ public class ZanoAssetDecimalsTests
 
         await PollAsync("tx");
         const string text = "The payment tx of 0.003 ZANOUSDX does not settle, because this invoice was made with 2 decimals for the asset and the Zano chain says 4. " +
-                            "Check in the wallet that can spend whether the payment is confirmed and the amount is right, then mark the invoice as settled or invalid by hand.";
+                            "Check in the wallet that can spend whether the payment is confirmed and the amount is right, or ask the server admin to do it. Then mark the invoice as settled or invalid by hand.";
         Assert.Equal(("invoice", text), Assert.Single(listener.InvoiceLog));
         Assert.Contains(text, Assert.Single(listener.Warnings));
         var notification = Assert.Single(listener.Notifications);
@@ -305,10 +306,41 @@ public class ZanoAssetDecimalsTests
         Assert.Equal(3, listener.InvoiceLog.Count);
     }
 
+    // The other payments of the poll go on, and this one stays in the scan until the store knows it.
+    [Theory]
+    [InlineData(2, 0)]
+    [InlineData(0, 2)]
+    public async Task AStoreThatCannotBeToldIsToldWithALaterPoll(int failReading, int failTelling)
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = Found(4) } };
+        var rpc = Rpc(node, listed: 4);
+        await rpc.UpdateSummary(Code);
+        var listener = new TestListener(rpc) { FailReading = failReading, FailTelling = failTelling };
+        var invoice = NewInvoice(2, AssetId, PaymentStatus.Processing);
+        Task<bool> IsHeldBack(CancellationToken token) => listener.IsHeldBackAsync(listener.Handler, invoice, AssetId, "tx", "pid", 30m, token);
+
+        for (var poll = 0; poll < 2; poll++)
+        {
+            Assert.True(await IsHeldBack(TestContext.Current.CancellationToken));
+            Assert.Single(listener.LeaveOutHeldBack(listener.Handler, invoice.GetPayments(false)));
+        }
+        Assert.Empty(listener.InvoiceLog);
+        Assert.Empty(listener.Warnings);
+        Assert.Equal(2, listener.Errors.Count(line => line.Contains("The payment tx of 0.003 ZANOUSDX does not settle") && line.Contains("The store could not be told")));
+
+        Assert.True(await IsHeldBack(TestContext.Current.CancellationToken));
+        Assert.Single(listener.InvoiceLog);
+        Assert.Empty(listener.LeaveOutHeldBack(listener.Handler, invoice.GetPayments(false)));
+
+        // When BTCPay stops, the poll ends.
+        listener = new TestListener(rpc) { FailReading = failReading, FailTelling = failTelling };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => IsHeldBack(new CancellationToken(true)));
+    }
+
     // BTCPay has no button for an invoice that is settled.
     [Theory]
-    [InlineData(InvoiceStatus.Expired, "Check in the wallet that can spend whether the payment is confirmed and the amount is right, then mark the invoice as settled or invalid by hand.")]
-    [InlineData(InvoiceStatus.Settled, "the Zano chain says 4. Check the payment in the wallet that can spend.")]
+    [InlineData(InvoiceStatus.Expired, "Check in the wallet that can spend whether the payment is confirmed and the amount is right, or ask the server admin to do it. Then mark the invoice as settled or invalid by hand.")]
+    [InlineData(InvoiceStatus.Settled, "the Zano chain says 4. Check the payment in the wallet that can spend, or ask the server admin to do it.")]
     public async Task TheStoreReadsWhatItCanDo(InvoiceStatus status, string expected)
     {
         using var node = new FakeNode { Assets = { [AssetId] = Found(4) } };
@@ -337,6 +369,23 @@ public class ZanoAssetDecimalsTests
         Assert.True(await listener.IsHeldBackAsync(listener.Handler, invoice, payment, listener.Handler.ParsePaymentDetails(payment.Details), TestContext.Current.CancellationToken));
 
         Assert.Contains("The payment tx of 0.003 ZANOUSDX does not settle", Assert.Single(listener.InvoiceLog).Message);
+    }
+
+    // Its page shows the recorded amounts, also those that settled before the update.
+    [Theory]
+    [InlineData(2, PaymentStatus.Processing, "ZANOUSDX: this invoice was made with 2 decimals, the Zano chain says 4. The amounts in the table are wrong.")]
+    [InlineData(6, PaymentStatus.Settled, "ZANOUSDX: this invoice was made with 6 decimals, the Zano chain says 4. The amounts in the table are wrong.")]
+    [InlineData(4, PaymentStatus.Settled, null)]
+    public async Task TheInvoiceSaysThatItsAmountsAreWrong(int saved, PaymentStatus recorded, string? expected)
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = Found(4) } };
+        var rpc = Rpc(node, listed: 4);
+        var handler = new TestListener(rpc).Handler;
+        var payment = Assert.Single(NewInvoice(saved, AssetId, recorded).GetPayments(false));
+
+        Assert.Null(ZanoListener.AmountProblem(handler, payment, rpc.Assets));
+        await rpc.UpdateSummary(Code);
+        Assert.Equal(expected, ZanoListener.AmountProblem(handler, payment, rpc.Assets));
     }
 
     // The answer comes a minute later. Only then is it clear whether the number of the invoice is right.
@@ -606,12 +655,20 @@ public class ZanoAssetDecimalsTests
 
         public ZanoPaymentMethodHandler Handler { get; } = new(Asset(4), rpc, null);
         public IEnumerable<string> Warnings => log.Entries.Where(entry => entry.Level == LogLevel.Warning).Select(entry => entry.Message);
+        public IEnumerable<string> Errors => log.Entries.Where(entry => entry.Level == LogLevel.Error).Select(entry => entry.Message);
+        public int FailReading { get; set; }
+        public int FailTelling { get; set; }
         public List<(string InvoiceId, string Message)> InvoiceLog { get; init; } = [];
         public List<ZanoPaymentNotCreditedNotification> Notifications { get; } = [];
-        internal override Task<IEnumerable<string>> ReadInvoiceLogAsync(string invoiceId)
-            => Task.FromResult(InvoiceLog.Where(line => line.InvoiceId == invoiceId).Select(line => line.Message));
+        internal override Task<IEnumerable<string>> ReadInvoiceLogAsync(string invoiceId) => FailReading-- > 0
+            ? throw new InvalidOperationException("The database is away.")
+            : Task.FromResult(InvoiceLog.Where(line => line.InvoiceId == invoiceId).Select(line => line.Message));
         internal override Task TellStoreAsync(string text, ZanoPaymentNotCreditedNotification notification)
         {
+            if (FailTelling-- > 0)
+            {
+                throw new InvalidOperationException("The database is away.");
+            }
             Notifications.Add(notification);
             InvoiceLog.Add((notification.InvoiceId, text));
             return Task.CompletedTask;

@@ -102,7 +102,7 @@ public class ZanoAssetDecimalsTests(ITestOutputHelper helper) : ZanoIntegrationT
         await PollTwiceAsync();
         Assert.Empty(await PaymentsAsync(unpaid.Id));
         var text = $" of 0.0123 {Code} does not settle, because this invoice was made with 2 decimals for the asset and the Zano chain says 4. " +
-                   "Check in the wallet that can spend whether the payment is confirmed and the amount is right, then mark the invoice as settled or invalid by hand.";
+                   "Check in the wallet that can spend whether the payment is confirmed and the amount is right, or ask the server admin to do it. Then mark the invoice as settled or invalid by hand.";
         Assert.Equal($"The payment {second}{text}", Assert.Single(await WarningsAsync(unpaid.Id)));
 
         // The store has one notification for each of the two. A new listener, as after a restart, repeats nothing.
@@ -116,6 +116,11 @@ public class ZanoAssetDecimalsTests(ITestOutputHelper helper) : ZanoIntegrationT
         var notification = notifications.Filter(new() { HasText = unpaid.Id });
         Assert.Contains($"Invoice {unpaid.Id}: The payment eeeeeeee…eeee{text}", await notification.InnerTextAsync());
         Assert.EndsWith($"/invoices/{unpaid.Id}", await notification.GetByText("Details").GetAttributeAsync("href"));
+
+        // The page of the invoice shows the recorded amount, so it says what is wrong with it.
+        await s.Page.GotoAsync(new Uri(s.ServerUri, $"invoices/{waiting.Id}").AbsoluteUri);
+        Assert.Equal($"{Code}: this invoice was made with 2 decimals, the Zano chain says 4. The amounts in the table are wrong.",
+            await s.Page.Locator(".zano-wrong-decimals").InnerTextAsync());
 
         // This one had settled under the earlier version, then its block was replaced. It is mined again.
         await SaveDecimalsAsync(2, partlyPaid.Id);
@@ -146,6 +151,9 @@ public class ZanoAssetDecimalsTests(ITestOutputHelper helper) : ZanoIntegrationT
         await SaveDecimalsAsync(4, unpaid.Id);
         await PollTwiceAsync();
         Assert.Equal(0.0123m, Assert.Single(await PaymentsAsync(unpaid.Id)).Value);
+        await s.Page.GotoAsync(new Uri(s.ServerUri, $"invoices/{unpaid.Id}").AbsoluteUri);
+        Assert.Equal(1, await s.Page.Locator("h5", new() { HasText = "Zano Payments" }).CountAsync());
+        Assert.Equal(0, await s.Page.Locator(".zano-wrong-decimals").CountAsync());
 
         async Task<(string Id, string PaymentId)> NewInvoiceAsync()
         {
