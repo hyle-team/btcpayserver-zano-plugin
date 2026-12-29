@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -7,6 +8,7 @@ using System.Threading.Tasks;
 using BTCPayServer.Data;
 using BTCPayServer.Logging;
 using BTCPayServer.Plugins.Zano.Payments;
+using BTCPayServer.Plugins.Zano.RPC.Models;
 using BTCPayServer.Services.Invoices;
 
 using Microsoft.Extensions.Logging;
@@ -22,12 +24,13 @@ namespace BTCPayServer.Plugins.Zano.Services
         private readonly ConcurrentDictionary<string, ZanoAssetState> _heldBack = new(StringComparer.OrdinalIgnoreCase);
 
         // For a transfer that the wallet lists. True if it must be neither recorded nor updated.
-        internal async Task<bool> IsHeldBackAsync(ZanoPaymentMethodHandler handler, InvoiceEntity invoice, string assetId,
+        internal Task<bool> IsHeldBackAsync(ZanoPaymentMethodHandler handler, InvoiceEntity invoice, string assetId,
             string txId, string paymentId, decimal atomicAmount, CancellationToken cancellationToken)
         {
             var id = $"{txId}#{paymentId}";
             var recorded = GetAllZanoPayments(invoice, handler.Network.CryptoCode).FirstOrDefault(p => p.Id == id);
-            return await IsHeldBackAsync(handler, invoice, recorded?.Status, assetId, txId, paymentId, atomicAmount, cancellationToken);
+            var hasSettled = recorded != null && HasSettled(recorded, handler.ParsePaymentDetails(recorded.Details));
+            return IsHeldBackAsync(handler, invoice, hasSettled, assetId, txId, paymentId, atomicAmount, cancellationToken);
         }
 
         // For a payment that is recorded already.
@@ -39,22 +42,25 @@ namespace BTCPayServer.Plugins.Zano.Services
             {
                 atomicAmount *= 10m;
             }
-            return IsHeldBackAsync(handler, invoice, payment.Status,
-                ZanoOnChainPaymentMethodDetails.ResolveAssetId(handler.Network, details.AssetId) ?? handler.Network.AssetId,
+            return IsHeldBackAsync(handler, invoice, HasSettled(payment, details), AssetIdOf(handler, details),
                 details.TransactionId, details.PaymentId, atomicAmount, cancellationToken);
         }
 
-        private async Task<bool> IsHeldBackAsync(ZanoPaymentMethodHandler handler, InvoiceEntity invoice, PaymentStatus? recorded,
+        private async Task<bool> IsHeldBackAsync(ZanoPaymentMethodHandler handler, InvoiceEntity invoice, bool hasSettled,
             string assetId, string txId, string paymentId, decimal atomicAmount, CancellationToken cancellationToken)
         {
-            // What has settled stays what it is.
             var network = handler.Network;
-            if (network.IsNative || recorded == PaymentStatus.Settled)
+            if (network.IsNative || hasSettled)
             {
                 return false;
             }
 
-            await _zanoRpcProvider.AskForAssetAsync(network.CryptoCode, assetId, cancellationToken);
+            // The status update asks for the asset in the list, so that no payment has to wait here
+            // for a node that does not answer. An open invoice can still have another asset.
+            if (!string.Equals(assetId, network.AssetId, StringComparison.OrdinalIgnoreCase))
+            {
+                await _zanoRpcProvider.AskForAssetAsync(network.CryptoCode, assetId, cancellationToken);
+            }
             var saved = SavedDecimals(handler, invoice);
             var state = _zanoRpcProvider.Assets.StateOf(network, assetId, saved);
             if (state == ZanoAssetState.Confirmed)
@@ -62,7 +68,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                 return false;
             }
 
-            var key = WorkKey(network.CryptoCode, invoice.Id, $"{txId}#{paymentId}");
+            var key = DropDetectionKey(txId, paymentId, assetId);
             if (_heldBack.TryGetValue(key, out var said) && said == state)
             {
                 return true;
@@ -82,6 +88,35 @@ namespace BTCPayServer.Plugins.Zano.Services
             _heldBack[key] = state;
             return true;
         }
+
+        // Once the store was told about a payment, nothing has to be asked about it any more. It is
+        // never counted, so without this every poll would look it up again.
+        private bool IsLeftToTheStore(string txId, string paymentId, string assetId)
+            => _heldBack.TryGetValue(DropDetectionKey(txId, paymentId, assetId), out var said) && said == ZanoAssetState.WrongDecimals;
+
+        internal void LeaveOutHeldBack(List<ZanoTransfer> history)
+        {
+            foreach (var transfer in history)
+            {
+                foreach (var received in transfer.SubtransfersByPid ?? [])
+                {
+                    received.Subtransfers?.RemoveAll(sub => IsLeftToTheStore(transfer.TxHash, received.PaymentId, sub.AssetId));
+                }
+            }
+        }
+
+        internal IEnumerable<PaymentEntity> LeaveOutHeldBack(ZanoPaymentMethodHandler handler, List<PaymentEntity> recorded)
+            => _heldBack.IsEmpty ? recorded : recorded.Where(payment => handler.ParsePaymentDetails(payment.Details) is not { } details
+                || !IsLeftToTheStore(details.TransactionId, details.PaymentId, AssetIdOf(handler, details))).ToList();
+
+        private static string AssetIdOf(ZanoPaymentMethodHandler handler, ZanoPaymentData details)
+            => ZanoOnChainPaymentMethodDetails.ResolveAssetId(handler.Network, details.AssetId) ?? handler.Network.AssetId;
+
+        // What has settled is not touched, also when it loses its block or its transaction later and
+        // comes back. The store was told about the loss, and has to be told that it is over.
+        private static bool HasSettled(PaymentEntity payment, ZanoPaymentData details)
+            => payment.Status is PaymentStatus.Settled or PaymentStatus.Unaccounted
+               || details is { SettledAt: not null } or { RegressionEpisode: > 0 } or { LossEpisode: > 0 };
 
         private static int SavedDecimals(ZanoPaymentMethodHandler handler, InvoiceEntity invoice)
             => invoice.GetPaymentPrompt(handler.PaymentMethodId)?.Divisibility ?? handler.Network.Divisibility;

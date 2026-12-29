@@ -271,7 +271,6 @@ public class ZanoAssetDecimalsTests
     [Theory]
     [InlineData(null)]
     [InlineData(PaymentStatus.Processing)]
-    [InlineData(PaymentStatus.Unaccounted)]
     public async Task APaymentInWrongDecimalsIsHeldBackAndTheStoreIsToldOnce(PaymentStatus? recorded)
     {
         using var node = new FakeNode { Assets = { [AssetId] = Found(4) } };
@@ -309,35 +308,106 @@ public class ZanoAssetDecimalsTests
 
     // The answer comes a minute later. Only then is it clear whether the number of the invoice is right.
     [Theory]
-    [InlineData(null, 4)]
-    [InlineData(NotFound, 4)]
-    [InlineData(null, 2)]
-    [InlineData(NotFound, 2)]
-    public async Task APaymentWaitsForTheAnswerWithoutAWordToTheStore(string? reply, int saved)
+    [InlineData(true, null, 4)]
+    [InlineData(true, NotFound, 4)]
+    [InlineData(true, null, 2)]
+    [InlineData(true, NotFound, 2)]
+    [InlineData(false, null, 4)]
+    [InlineData(false, NotFound, 2)]
+    public async Task APaymentWaitsForTheAnswerWithoutAWordToTheStore(bool inTheList, string? reply, int saved)
     {
-        using var node = new FakeNode { Assets = { [AssetId] = reply } };
+        var assetId = inTheList ? AssetId : OtherAssetId;
+        using var node = new FakeNode { Assets = { [AssetId] = Found(4), [assetId] = reply } };
         var rpc = Rpc(node, listed: 4);
         await rpc.UpdateSummary(Code);
         var listener = new TestListener(rpc);
-        var invoice = NewInvoice(saved, AssetId);
-        Task<bool> IsHeldBack() => listener.IsHeldBackAsync(listener.Handler, invoice, AssetId, "tx", "pid", 30m, TestContext.Current.CancellationToken);
+        var invoice = NewInvoice(saved, assetId);
+        Task<bool> IsHeldBack() => listener.IsHeldBackAsync(listener.Handler, invoice, assetId, "tx", "pid", 30m, TestContext.Current.CancellationToken);
 
         Assert.True(await IsHeldBack());
         Assert.True(await IsHeldBack());
         Assert.Empty(listener.InvoiceLog);
         Assert.Contains("the payment tx waits", Assert.Single(listener.Warnings));
 
-        node.Assets[AssetId] = Found(4);
+        node.Assets[assetId] = Found(4);
         Clock(rpc).Now += TimeSpan.FromMinutes(1);
+        if (inTheList)
+        {
+            // The status update asks for this one. The payments of a poll never wait for the answer.
+            var asked = node.Asked(assetId);
+            Assert.True(await IsHeldBack());
+            Assert.Equal(asked, node.Asked(assetId));
+            await rpc.UpdateSummary(Code);
+        }
         Assert.Equal(saved != 4, await IsHeldBack());
         Assert.Equal(saved != 4 ? 1 : 0, listener.InvoiceLog.Count);
     }
 
+    // Every poll reads the history of the wallet and the recorded payments again. What was left to
+    // the store is not looked up any more. What waits for the answer is.
     [Theory]
-    [InlineData(4, null)]
-    [InlineData(4, PaymentStatus.Processing)]
-    [InlineData(2, PaymentStatus.Settled)]
-    public async Task ARightNumberAndASettledPaymentAreLeftAlone(int saved, PaymentStatus? recorded)
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task APaymentThatWasLeftToTheStoreIsNotLookedUpAgain(bool answered)
+    {
+        static object Transfer(string tx, params string[] assets) => new
+        {
+            tx_hash = tx,
+            height = 5,
+            subtransfers_by_pid = new[] { new { payment_id = "pid", subtransfers = assets.Select(asset => new { asset_id = asset, amount = 30, is_income = true }) } }
+        };
+        using var node = new FakeNode
+        {
+            Assets = { [AssetId] = answered ? Found(4) : null },
+            History = JsonConvert.SerializeObject(new { result = new { transfers = new[] { Transfer("tx", AssetId, ZanoAssets.NativeAssetId), Transfer("next", AssetId) } } })
+        };
+        var rpc = Rpc(node, listed: 4);
+        await rpc.UpdateSummary(Code);
+        var listener = new TestListener(rpc);
+        var invoice = NewInvoice(2, AssetId, PaymentStatus.Processing);
+        List<string> all = [$"tx {AssetId}", $"tx {ZanoAssets.NativeAssetId}", $"next {AssetId}"];
+        async Task<List<string>> HistoryAsync() => (await listener.FetchWalletTransfersAsync(rpc.WalletRpcClients[Code], Code, TestContext.Current.CancellationToken)).Transfers
+            .SelectMany(transfer => transfer.SubtransfersByPid.SelectMany(received => received.Subtransfers).Select(sub => $"{transfer.TxHash} {sub.AssetId}")).ToList();
+
+        Assert.Equal(all, await HistoryAsync());
+        Assert.Single(listener.LeaveOutHeldBack(listener.Handler, invoice.GetPayments(false)));
+        Assert.True(await listener.IsHeldBackAsync(listener.Handler, invoice, AssetId, "tx", "pid", 30m, TestContext.Current.CancellationToken));
+
+        Assert.Equal(answered ? all[1..] : all, await HistoryAsync());
+        Assert.Equal(answered ? 0 : 1, listener.LeaveOutHeldBack(listener.Handler, invoice.GetPayments(false)).Count());
+    }
+
+    // What had settled can lose its block or its transaction. When that comes back, the payment
+    // settles again, and the store hears about it.
+    [Theory]
+    [InlineData(PaymentStatus.Settled, null)]
+    [InlineData(PaymentStatus.Unaccounted, null)]
+    [InlineData(PaymentStatus.Processing, "settledAt")]
+    [InlineData(PaymentStatus.Processing, "regressionEpisode")]
+    [InlineData(PaymentStatus.Processing, "lossEpisode")]
+    public async Task APaymentThatHadSettledIsLeftAlone(PaymentStatus recorded, string? trace)
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = Found(4) } };
+        var rpc = Rpc(node, listed: 4);
+        await rpc.UpdateSummary(Code);
+        var listener = new TestListener(rpc);
+        var invoice = NewInvoice(2, AssetId, recorded);
+        var payment = Assert.Single(invoice.GetPayments(false));
+        if (trace != null)
+        {
+            payment.Details[trace] = 1;
+        }
+
+        Assert.False(await listener.IsHeldBackAsync(listener.Handler, invoice, AssetId, "tx", "pid", 30m, TestContext.Current.CancellationToken));
+        Assert.False(await listener.IsHeldBackAsync(listener.Handler, invoice, payment, listener.Handler.ParsePaymentDetails(payment.Details), TestContext.Current.CancellationToken));
+        Assert.Empty(listener.InvoiceLog);
+        Assert.Empty(listener.Warnings);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(PaymentStatus.Processing)]
+    public async Task APaymentInTheRightDecimalsIsLeftAlone(PaymentStatus? recorded)
     {
         using var node = new FakeNode { Assets = { [AssetId] = Found(4) } };
 
@@ -346,7 +416,7 @@ public class ZanoAssetDecimalsTests
         await rpc.UpdateSummary(Code);
         var listener = new TestListener(rpc);
 
-        Assert.False(await listener.IsHeldBackAsync(listener.Handler, NewInvoice(saved, AssetId, recorded), AssetId, "tx", "pid", 30m, TestContext.Current.CancellationToken));
+        Assert.False(await listener.IsHeldBackAsync(listener.Handler, NewInvoice(4, AssetId, recorded), AssetId, "tx", "pid", 30m, TestContext.Current.CancellationToken));
         Assert.Empty(listener.InvoiceLog);
         Assert.Empty(listener.Warnings);
     }
@@ -522,6 +592,8 @@ public class ZanoAssetDecimalsTests
         public bool IsDown { get; set; }
         public int NetworkState { get; init; } = 2;
 
+        public string? History { get; init; }
+
         // The reply for each asset. Null: the call fails.
         public Dictionary<string, string?> Assets { get; } = [];
         public Dictionary<string, int> Calls { get; } = [];
@@ -547,6 +619,9 @@ public class ZanoAssetDecimalsTests
                     break;
                 case "make_integrated_address":
                     reply = $$$"""{"result":{"integrated_address":"iZ{{{payload["params"]!.Value<string>("payment_id")}}}"}}""";
+                    break;
+                case "get_recent_txs_and_info2":
+                    reply = History;
                     break;
                 case "get_asset_info":
                     var assetId = payload["params"]!.Value<string>("asset_id")!;

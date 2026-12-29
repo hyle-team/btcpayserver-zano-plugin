@@ -239,7 +239,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                     }
                     return (
                         Invoice: entity,
-                        ExistingPayments: (IEnumerable<PaymentEntity>)existing,
+                        ExistingPayments: LeaveOutHeldBack(handler, existing),
                         Prompt: entity.GetPaymentPrompt(paymentMethodId),
                         AssetId: assetId,
                         ConfirmationThreshold: promptDetails?.InvoiceSettledConfirmationThreshold,
@@ -328,6 +328,7 @@ namespace BTCPayServer.Plugins.Zano.Services
                 }
 
                 allTransfers.AddRange(result.Transfers);
+                LeaveOutHeldBack(result.Transfers);
 
                 if (result.Transfers.Count < PageSize)
                 {

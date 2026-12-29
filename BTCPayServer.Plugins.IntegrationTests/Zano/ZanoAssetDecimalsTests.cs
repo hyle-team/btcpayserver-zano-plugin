@@ -62,7 +62,7 @@ public class ZanoAssetDecimalsTests(ITestOutputHelper helper) : ZanoIntegrationT
         }
     }
 
-    // Both invoices look as if an earlier version had made them with 2 decimals in the list.
+    // The invoices look as if an earlier version had made them with 2 decimals in the list.
     [Fact]
     public async Task PaymentsToAnInvoiceWithWrongDecimalsAreLeftToTheStore()
     {
@@ -76,9 +76,9 @@ public class ZanoAssetDecimalsTests(ITestOutputHelper helper) : ZanoIntegrationT
         var rpc = s.Server.PayTester.GetService<ZanoRpcProvider>();
         var size = rpc.Summaries[Code].CurrentHeight;
         var group = s.Server.PayTester.GetService<ZanoConfiguration>().GroupByWallet().Single(g => g.CryptoCodes.Contains(Code));
-        var (unpaid, waiting) = (await NewInvoiceAsync(), await NewInvoiceAsync());
+        var (unpaid, waiting, partlyPaid) = (await NewInvoiceAsync(), await NewInvoiceAsync(), await NewInvoiceAsync());
         using var fixture = new ZanoProcessingReconciliationTests.ProbeFixture(rpc, size, ZanoProcessingReconciliationTests.Confirmed(size), Code);
-        var (first, second) = (new string('d', 64), new string('e', 64));
+        var (first, second, third, fourth) = (new string('d', 64), new string('e', 64), new string('f', 64), new string('c', 64));
 
         // One payment was recorded without a confirmation, and has left the history of the wallet since.
         fixture.Daemon.Reply = """{"result":{"status":"OK","tx_info":{"keeper_block":-1}}}""";
@@ -102,7 +102,32 @@ public class ZanoAssetDecimalsTests(ITestOutputHelper helper) : ZanoIntegrationT
         Assert.Equal($"The payment {second} of 0.0123 {Code} does not settle, because this invoice was made with 2 decimals for the asset and the Zano chain says 4. " +
                      "Check the payment, then mark the invoice as settled or invalid by hand.", Assert.Single(await WarningsAsync(unpaid.Id)));
 
+        // This one had settled under the earlier version, then its block was replaced. It is mined again.
+        await SaveDecimalsAsync(2, partlyPaid.Id);
+        await s.Server.PayTester.GetService<PaymentService>().AddPayment(new PaymentData
+        {
+            Id = $"{third}#{partlyPaid.PaymentId}",
+            InvoiceDataId = partlyPaid.Id,
+            Status = PaymentStatus.Processing,
+            Currency = Code,
+            Amount = 0.3m,
+            Created = DateTimeOffset.UtcNow
+        }.Set(await repository.GetInvoice(partlyPaid.Id), handler, new ZanoPaymentData
+        {
+            TransactionId = third,
+            PaymentId = partlyPaid.PaymentId,
+            AssetId = assetId,
+            InvoiceSettledConfirmationThreshold = 1,
+            SettledAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+        }));
+        fixture.Wallet.Receipts = [ZanoProcessingReconciliationTests.Receipt(third, partlyPaid.PaymentId, size - 10, assetId, 30m)];
+        await PollTwiceAsync();
+        var back = Assert.Single(await PaymentsAsync(partlyPaid.Id));
+        Assert.Equal((PaymentStatus.Settled, 0.3m), (back.Status, back.Value));
+        Assert.Empty(await WarningsAsync(partlyPaid.Id));
+
         // With the right number the same transfer is a payment.
+        fixture.Wallet.Receipts = [ZanoProcessingReconciliationTests.Receipt(fourth, unpaid.PaymentId, size - 10, assetId, 123m)];
         await SaveDecimalsAsync(4, unpaid.Id);
         await PollTwiceAsync();
         Assert.Equal(0.0123m, Assert.Single(await PaymentsAsync(unpaid.Id)).Value);
