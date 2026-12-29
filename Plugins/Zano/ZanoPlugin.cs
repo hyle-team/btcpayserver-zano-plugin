@@ -16,6 +16,7 @@ using BTCPayServer.Services.Rates;
 
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 
 using NBitcoin;
@@ -49,11 +50,7 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
             CryptoCode = NativeCryptoCode,
             DisplayName = "Zano",
             Divisibility = ZanoAssets.NativeDecimals,
-            DefaultRateRules = new[]
-            {
-                    "ZANO_USD = zanocoinpaprika(ZANO_USD)",
-                    "ZANO_X = ZANO_USD * USD_X"
-                },
+            DefaultRateRules = ZanoAssetDefinition.BuildRateRules(NativeCryptoCode, $"{ZanoExplorerRateProvider.Id}(ZANO_USD)", []),
             CryptoImagePath = "zano.svg",
             UriScheme = "zano",
             AssetId = ZanoAssets.NativeAssetId,
@@ -61,7 +58,15 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
             IsNative = true
         };
 
-        services.AddRateProvider<ZanoCoinPaprikaRateProvider>();
+        services.TryAddSingleton(TimeProvider.System);
+        services.AddSingleton<ZanoExplorerPrice>();
+        services.AddSingleton<ZanoPriceWatch>();
+        services.AddScheduledTask<ZanoPriceNotices>(TimeSpan.FromMinutes(1));
+        services.AddSingleton<INotificationHandler, ZanoPriceNotification.Handler>();
+        services.AddUIExtension("layout-banner", "/Views/Zano/ZanoPriceBanner.cshtml");
+        services.AddRateProvider<ZanoExplorerRateProvider>();
+        services.AddSingleton<ZanoCoinPaprikaRateProvider>();
+        services.AddSingleton<IRateProvider>(provider => provider.GetRequiredService<ZanoCoinPaprikaRateProvider>());
         RegisterNetwork(services, nativeNetwork, blockExplorerLink);
 
         // Register ZANO + each configured CA in BTCPay's CurrencyNameTable so they appear
@@ -73,6 +78,7 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
         };
 
         var extraAssets = ParseExtraAssets(configuration, pluginServices);
+        var priced = new List<string> { nativeNetwork.CryptoCode };
         foreach (var asset in extraAssets)
         {
             var caNetwork = new ZanoSpecificBtcPayNetwork()
@@ -80,7 +86,7 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
                 CryptoCode = asset.CryptoCode,
                 DisplayName = asset.DisplayName,
                 Divisibility = asset.Decimals,
-                DefaultRateRules = asset.BuildDefaultRateRules(),
+                DefaultRateRules = asset.BuildDefaultRateRules(priced),
                 CryptoImagePath = "zano.svg",
                 UriScheme = "zano",
                 AssetId = asset.AssetId,
@@ -88,6 +94,10 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
                 IsNative = false
             };
             RegisterNetwork(services, caNetwork, blockExplorerLink);
+            if (caNetwork.DefaultRateRules.Length > 0)
+            {
+                priced.Add(caNetwork.CryptoCode);
+            }
             currencyData.Add(new() { Code = caNetwork.CryptoCode, Name = caNetwork.DisplayName, Divisibility = caNetwork.Divisibility, Symbol = caNetwork.AssetTicker, Crypto = true });
         }
 

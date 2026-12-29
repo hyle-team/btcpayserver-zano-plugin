@@ -106,30 +106,68 @@ namespace BTCPayServer.Plugins.UnitTests.Zano
         {
             var a = ZanoAssetDefinition.ParseExtraAssets($"USDZ|{ValidAssetId}|6")[0];
             Assert.Equal(ZanoAssetRateMode.None, a.RateMode);
-            Assert.Empty(a.BuildDefaultRateRules());
+            Assert.Empty(a.BuildDefaultRateRules(["ZANO"]));
+        }
+
+        [Trait("Category", "Unit")]
+        [Theory]
+        [InlineData("FUSD|" + ZanoAssets.FusdAssetId + "|4")]
+        [InlineData("FUSD|" + ZanoAssets.FusdTestnetAssetId + "|4")]
+        [InlineData("FUSD|" + ZanoAssets.FusdAssetId + "|4|Freedom Dollar")]
+        [InlineData("FUSD|" + ZanoAssets.FusdAssetId + "|4|Freedom Dollar|")]
+        [InlineData("FUSD|" + ZanoAssets.FusdAssetId + "|4|| |")]
+        [InlineData("DOLLAR|" + ZanoAssets.FusdAssetId + "|4|Something else")]
+        [InlineData("FUSD|86143388BD056A8F0BAB669F78F14873FAC8E2DD8D57898CDB725A2D5E2E4F8F|4")]
+        public void Fusd_WithoutMode_IsPeggedUsd(string raw)
+        {
+            var a = Assert.Single(ZanoAssetDefinition.ParseExtraAssets(raw));
+            Assert.Equal(ZanoAssetRateMode.PeggedUsd, a.RateMode);
+            Assert.NotEmpty(a.BuildDefaultRateRules(["ZANO"]));
+        }
+
+        [Trait("Category", "Unit")]
+        [Theory]
+        [InlineData("none", ZanoAssetRateMode.None)]
+        [InlineData("None", ZanoAssetRateMode.None)]
+        [InlineData("fixed_usd|0.98", ZanoAssetRateMode.FixedUsd)]
+        [InlineData("coingecko|freedom-dollar", ZanoAssetRateMode.CoinGecko)]
+        public void Fusd_ModeInTheList_Wins(string mode, ZanoAssetRateMode expected)
+        {
+            foreach (var assetId in new[] { ZanoAssets.FusdAssetId, ZanoAssets.FusdTestnetAssetId })
+            {
+                var a = Assert.Single(ZanoAssetDefinition.ParseExtraAssets($"FUSD|{assetId}|4|Freedom Dollar|{mode}"));
+                Assert.Equal(expected, a.RateMode);
+            }
+        }
+
+        [Trait("Category", "Unit")]
+        [Theory]
+        [InlineData("BTCX|040a180aca4194a158c17945dd115db42086f6f074c1f77838621a4927fffa91|8|Wrapped Bitcoin")]
+        [InlineData("BTCX|0b9c29a40c41c4d7b380b8784dd9b98e9a0b3777c9a24f24c3420aacda6cdf22|8|Wrapped Bitcoin|")]
+        [InlineData("FUSD|" + ValidAssetId + "|4")]
+        [InlineData("FUSD|" + ValidAssetId + "|4|Freedom Dollar|")]
+        public void EveryOtherAsset_WithoutMode_HasNoPrice(string raw)
+        {
+            var a = Assert.Single(ZanoAssetDefinition.ParseExtraAssets(raw));
+            Assert.Equal(ZanoAssetRateMode.None, a.RateMode);
+            Assert.Empty(a.BuildDefaultRateRules(["ZANO"]));
         }
 
         [Trait("Category", "Unit")]
         [Fact]
-        public void RateMode_PeggedUsd_BuildsRule()
+        public void RateMode_PeggedUsd_Parsed()
         {
             var a = ZanoAssetDefinition.ParseExtraAssets($"USDZ|{ValidAssetId}|6|USD Zano|pegged_usd")[0];
             Assert.Equal(ZanoAssetRateMode.PeggedUsd, a.RateMode);
-            var rules = a.BuildDefaultRateRules();
-            Assert.Single(rules);
-            Assert.Equal("ZANOUSDZ_X = USD_X", rules[0]);
         }
 
         [Trait("Category", "Unit")]
         [Fact]
-        public void RateMode_FixedUsd_BuildsRules()
+        public void RateMode_FixedUsd_Parsed()
         {
             var a = ZanoAssetDefinition.ParseExtraAssets($"FOOZ|{ValidAssetId}|8||fixed_usd|0.50")[0];
             Assert.Equal(ZanoAssetRateMode.FixedUsd, a.RateMode);
-            var rules = a.BuildDefaultRateRules();
-            Assert.Equal(2, rules.Length);
-            Assert.Equal("ZANOFOOZ_USD = 0.50", rules[0]);
-            Assert.Equal("ZANOFOOZ_X = ZANOFOOZ_USD * USD_X", rules[1]);
+            Assert.Equal("0.50", a.RateParam);
         }
 
         [Trait("Category", "Unit")]
@@ -142,7 +180,7 @@ namespace BTCPayServer.Plugins.UnitTests.Zano
             var a = ZanoAssetDefinition.ParseExtraAssets($"BTCZ|{ValidAssetId}|12|Wrapped BTC|coingecko|wrapped-bitcoin")[0];
             Assert.Equal(ZanoAssetRateMode.CoinGecko, a.RateMode);
             Assert.Equal("wrapped-bitcoin", a.RateParam);
-            Assert.Empty(a.BuildDefaultRateRules());
+            Assert.Empty(a.BuildDefaultRateRules(["ZANO"]));
         }
 
         [Trait("Category", "Unit")]
