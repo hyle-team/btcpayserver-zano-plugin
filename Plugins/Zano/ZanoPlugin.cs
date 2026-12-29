@@ -92,6 +92,7 @@ public class ZanoPlugin : BaseBTCPayServerPlugin
         }
 
         services.AddSingleton<CurrencyDataProvider>(new InMemoryCurrencyDataProvider(currencyData.ToArray()));
+        services.AddSingleton<INotificationHandler, ZanoPaymentNotCreditedNotification.Handler>();
 
         services.AddSingleton(provider =>
                 ConfigureZanoConfiguration(provider));

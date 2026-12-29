@@ -278,16 +278,48 @@ public class ZanoAssetDecimalsTests
         await rpc.UpdateSummary(Code);
         var listener = new TestListener(rpc);
         var invoice = NewInvoice(2, AssetId, recorded);
-
-        for (var poll = 0; poll < 3; poll++)
+        async Task PollAsync(string tx)
         {
-            Assert.True(await listener.IsHeldBackAsync(listener.Handler, invoice, AssetId, "tx", "pid", 30m, TestContext.Current.CancellationToken));
+            for (var poll = 0; poll < 3; poll++)
+            {
+                Assert.True(await listener.IsHeldBackAsync(listener.Handler, invoice, AssetId, tx, "pid", 30m, TestContext.Current.CancellationToken));
+            }
         }
 
+        await PollAsync("tx");
         const string text = "The payment tx of 0.003 ZANOUSDX does not settle, because this invoice was made with 2 decimals for the asset and the Zano chain says 4. " +
-                            "Check the payment, then mark the invoice as settled or invalid by hand.";
+                            "Check in the wallet that the payment is confirmed and the amount is right, then mark the invoice as settled or invalid by hand.";
         Assert.Equal(("invoice", text), Assert.Single(listener.InvoiceLog));
         Assert.Contains(text, Assert.Single(listener.Warnings));
+        var notification = Assert.Single(listener.Notifications);
+        Assert.Equal(("store", "invoice", $"Invoice invoice: {text}"), (notification.StoreId, notification.InvoiceId, notification.Text));
+
+        // After a restart, only a payment that the log of the invoice does not have yet is news.
+        listener = new TestListener(rpc) { InvoiceLog = [("invoice", null!), .. listener.InvoiceLog] };
+        await PollAsync("tx");
+        Assert.Empty(listener.Warnings);
+        Assert.Empty(listener.Notifications);
+        await PollAsync("next");
+        Assert.Contains("The payment next of", Assert.Single(listener.Notifications).Text);
+        Assert.Equal(3, listener.InvoiceLog.Count);
+    }
+
+    // BTCPay has no button for an invoice that is settled.
+    [Theory]
+    [InlineData(InvoiceStatus.Expired, "Check in the wallet that the payment is confirmed and the amount is right, then mark the invoice as settled or invalid by hand.")]
+    [InlineData(InvoiceStatus.Settled, "the Zano chain says 4. Check the payment in the wallet.")]
+    public async Task TheStoreReadsWhatItCanDo(InvoiceStatus status, string expected)
+    {
+        using var node = new FakeNode { Assets = { [AssetId] = Found(4) } };
+        var rpc = Rpc(node, listed: 4);
+        await rpc.UpdateSummary(Code);
+        var listener = new TestListener(rpc);
+        var invoice = NewInvoice(2, AssetId);
+        invoice.Status = status;
+
+        Assert.True(await listener.IsHeldBackAsync(listener.Handler, invoice, AssetId, "tx", "pid", 30m, TestContext.Current.CancellationToken));
+
+        Assert.EndsWith(expected, Assert.Single(listener.InvoiceLog).Message);
     }
 
     // The row says 0.3, which are the 30 atomic units above in 2 decimals.
@@ -440,7 +472,7 @@ public class ZanoAssetDecimalsTests
     // The chain allows up to 255 decimals. No amount can be calculated with those.
     [Fact]
     public void APaymentInMoreDecimalsThanThePluginSupportsIsToldInAtomicUnits()
-        => Assert.StartsWith("The payment tx of 30 atomic units of ZANOUSDX does not settle", ZanoAssetTexts.ForPayment("tx", 30m, Code, 2, 255, true));
+        => Assert.StartsWith("The payment tx of 30 atomic units of ZANOUSDX does not settle", ZanoAssetTexts.ForPayment("tx", 30m, Code, 2, 255));
 
     [Fact]
     public async Task TheServerLogSaysItOncePerChange()
@@ -570,10 +602,14 @@ public class ZanoAssetDecimalsTests
 
         public ZanoPaymentMethodHandler Handler { get; } = new(Asset(4), rpc, null);
         public IEnumerable<string> Warnings => log.Entries.Where(entry => entry.Level == LogLevel.Warning).Select(entry => entry.Message);
-        public List<(string InvoiceId, string Message)> InvoiceLog { get; } = [];
-        internal override Task WarnInInvoiceLogAsync(string invoiceId, string message)
+        public List<(string InvoiceId, string Message)> InvoiceLog { get; init; } = [];
+        public List<ZanoPaymentNotCreditedNotification> Notifications { get; } = [];
+        internal override Task<IEnumerable<string>> ReadInvoiceLogAsync(string invoiceId)
+            => Task.FromResult(InvoiceLog.Where(line => line.InvoiceId == invoiceId).Select(line => line.Message));
+        internal override Task TellStoreAsync(string text, ZanoPaymentNotCreditedNotification notification)
         {
-            InvoiceLog.Add((invoiceId, message));
+            Notifications.Add(notification);
+            InvoiceLog.Add((notification.InvoiceId, text));
             return Task.CompletedTask;
         }
     }

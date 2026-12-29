@@ -9,6 +9,8 @@ using BTCPayServer.Plugins.Zano.Services;
 using BTCPayServer.Services.Invoices;
 using BTCPayServer.Tests;
 
+using Microsoft.Extensions.DependencyInjection;
+
 using Newtonsoft.Json.Linq;
 
 using Xunit;
@@ -99,8 +101,21 @@ public class ZanoAssetDecimalsTests(ITestOutputHelper helper) : ZanoIntegrationT
         fixture.Wallet.Receipts = [ZanoProcessingReconciliationTests.Receipt(second, unpaid.PaymentId, size - 10, assetId, 123m)];
         await PollTwiceAsync();
         Assert.Empty(await PaymentsAsync(unpaid.Id));
-        Assert.Equal($"The payment {second} of 0.0123 {Code} does not settle, because this invoice was made with 2 decimals for the asset and the Zano chain says 4. " +
-                     "Check the payment, then mark the invoice as settled or invalid by hand.", Assert.Single(await WarningsAsync(unpaid.Id)));
+        var text = $" of 0.0123 {Code} does not settle, because this invoice was made with 2 decimals for the asset and the Zano chain says 4. " +
+                   "Check in the wallet that the payment is confirmed and the amount is right, then mark the invoice as settled or invalid by hand.";
+        Assert.Equal($"The payment {second}{text}", Assert.Single(await WarningsAsync(unpaid.Id)));
+
+        // The store has one notification for each of the two. A new listener, as after a restart, repeats nothing.
+        listener = ActivatorUtilities.CreateInstance<ZanoListener>(s.Server.PayTester.ServiceProvider);
+        await PollTwiceAsync();
+        Assert.Single(await WarningsAsync(waiting.Id));
+        Assert.Single(await WarningsAsync(unpaid.Id));
+        await s.Page.GotoAsync(new Uri(s.ServerUri, "notifications").AbsoluteUri);
+        var notifications = s.Page.Locator(".notification-row", new() { HasText = "does not settle" });
+        Assert.Equal(2, await notifications.CountAsync());
+        var notification = notifications.Filter(new() { HasText = unpaid.Id });
+        Assert.Contains($"Invoice {unpaid.Id}: The payment eeeeeeee…eeee{text}", await notification.InnerTextAsync());
+        Assert.EndsWith($"/invoices/{unpaid.Id}", await notification.GetByText("Details").GetAttributeAsync("href"));
 
         // This one had settled under the earlier version, then its block was replaced. It is mined again.
         await SaveDecimalsAsync(2, partlyPaid.Id);

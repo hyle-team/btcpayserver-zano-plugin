@@ -10,6 +10,7 @@ using BTCPayServer.Logging;
 using BTCPayServer.Plugins.Zano.Payments;
 using BTCPayServer.Plugins.Zano.RPC.Models;
 using BTCPayServer.Services.Invoices;
+using BTCPayServer.Services.Notifications;
 
 using Microsoft.Extensions.Logging;
 
@@ -75,10 +76,8 @@ namespace BTCPayServer.Plugins.Zano.Services
             }
             if (state == ZanoAssetState.WrongDecimals)
             {
-                var text = ZanoAssetTexts.ForPayment(txId, atomicAmount, network.CryptoCode, saved,
-                    _zanoRpcProvider.Assets.DecimalsOf(assetId).GetValueOrDefault(), invoice.GetInvoiceState().CanMarkComplete());
-                _logger.LogWarning("Invoice {InvoiceId}, store {StoreId}: {Problem}", invoice.Id, invoice.StoreId, text);
-                await WarnInInvoiceLogAsync(invoice.Id, text);
+                await TellStoreOnceAsync(invoice, txId, ZanoAssetTexts.ForPayment(txId, atomicAmount, network.CryptoCode, saved,
+                    _zanoRpcProvider.Assets.DecimalsOf(assetId).GetValueOrDefault()));
             }
             else
             {
@@ -87,6 +86,25 @@ namespace BTCPayServer.Plugins.Zano.Services
             }
             _heldBack[key] = state;
             return true;
+        }
+
+        // The log of the invoice keeps what was said, so a restart does not repeat it. The notification
+        // goes along because nobody opens an invoice that looks unpaid.
+        private async Task TellStoreOnceAsync(InvoiceEntity invoice, string txId, string problem)
+        {
+            if ((await ReadInvoiceLogAsync(invoice.Id)).Any(line => line?.StartsWith(problem, StringComparison.Ordinal) == true))
+            {
+                return;
+            }
+
+            var text = $"{problem} {ZanoAssetTexts.WhatToDo(invoice.GetInvoiceState().CanMarkComplete())}";
+            _logger.LogWarning("Invoice {InvoiceId}, store {StoreId}: {Problem}", invoice.Id, invoice.StoreId, text);
+            await TellStoreAsync(text, new ZanoPaymentNotCreditedNotification
+            {
+                StoreId = invoice.StoreId,
+                InvoiceId = invoice.Id,
+                Text = $"Invoice {invoice.Id}: {text.Replace(txId, ZanoAssetTexts.Short(txId))}"
+            });
         }
 
         // Once the store was told about a payment, nothing has to be asked about it any more. It is
@@ -121,11 +139,16 @@ namespace BTCPayServer.Plugins.Zano.Services
         private static int SavedDecimals(ZanoPaymentMethodHandler handler, InvoiceEntity invoice)
             => invoice.GetPaymentPrompt(handler.PaymentMethodId)?.Divisibility ?? handler.Network.Divisibility;
 
-        internal virtual Task WarnInInvoiceLogAsync(string invoiceId, string message)
+        internal virtual async Task<IEnumerable<string>> ReadInvoiceLogAsync(string invoiceId)
+            => (await _invoiceRepository.GetInvoiceLogs(invoiceId)).Select(line => line.Message);
+
+        // The log comes last. If one of the two fails, the next poll does both again.
+        internal virtual async Task TellStoreAsync(string text, ZanoPaymentNotCreditedNotification notification)
         {
+            await _notificationSender.SendNotification(new StoreScope(notification.StoreId), notification);
             var logs = new InvoiceLogs();
-            logs.Write(message, InvoiceEventData.EventSeverity.Warning);
-            return _invoiceRepository.AddInvoiceLogs(invoiceId, logs);
+            logs.Write(text, InvoiceEventData.EventSeverity.Warning);
+            await _invoiceRepository.AddInvoiceLogs(notification.InvoiceId, logs);
         }
     }
 }

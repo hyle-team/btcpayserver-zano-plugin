@@ -40,14 +40,19 @@ namespace BTCPayServer.Plugins.Zano.Services
             _ => null
         };
 
-        // For the log of an invoice that was made with a wrong number of decimals.
-        public static string ForPayment(string txId, decimal atomicAmount, string cryptoCode, int saved, int onChain, bool canMark)
+        // For the store, about a payment to an invoice that was made with a wrong number of decimals.
+        public static string ForPayment(string txId, decimal atomicAmount, string cryptoCode, int saved, int onChain)
         {
             var amount = onChain <= MostDecimals
                 ? FormattableString.Invariant($"{ZanoMoney.FromAtomic(atomicAmount, onChain):0.##################} {cryptoCode}")
                 : FormattableString.Invariant($"{atomicAmount:0} atomic units of {cryptoCode}");
-            return $"The payment {txId} of {amount} does not settle, because this invoice was made with {saved} decimals for the asset and the Zano chain says {onChain}. " +
-                   (canMark ? "Check the payment, then mark the invoice as settled or invalid by hand." : "Check the payment in the wallet.");
+            return $"The payment {txId} of {amount} does not settle, because this invoice was made with {saved} decimals for the asset and the Zano chain says {onChain}.";
         }
+
+        public static string WhatToDo(bool canMark) => canMark
+            ? "Check in the wallet that the payment is confirmed and the amount is right, then mark the invoice as settled or invalid by hand."
+            : "Check the payment in the wallet.";
+
+        public static string Short(string txId) => txId.Length > 12 ? $"{txId[..8]}…{txId[^4..]}" : txId;
     }
 }
