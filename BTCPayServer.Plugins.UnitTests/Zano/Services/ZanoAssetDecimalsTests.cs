@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 
 using BTCPayServer.Abstractions.Contracts;
@@ -361,15 +362,17 @@ public class ZanoAssetDecimalsTests
         Assert.Empty(listener.InvoiceLog);
         Assert.Contains("the payment tx waits", Assert.Single(listener.Warnings));
 
+        // The node takes its time. Nobody waits for it, because the other payments are next.
+        var answer = new TaskCompletionSource();
+        node.AnswersAfter = answer.Task;
         node.Assets[assetId] = Found(4);
         Clock(rpc).Now += TimeSpan.FromMinutes(1);
-        if (inTheList)
+        Assert.True(await IsHeldBack().WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken));
+
+        answer.SetResult();
+        for (var i = 0; i < 100 && rpc.Assets.DecimalsOf(assetId) is null; i++)
         {
-            // The status update asks for this one. The payments of a poll never wait for the answer.
-            var asked = node.Asked(assetId);
-            Assert.True(await IsHeldBack());
-            Assert.Equal(asked, node.Asked(assetId));
-            await rpc.UpdateSummary(Code);
+            await Task.Delay(20, TestContext.Current.CancellationToken);
         }
         Assert.Equal(saved != 4, await IsHeldBack());
         Assert.Equal(saved != 4 ? 1 : 0, listener.InvoiceLog.Count);
@@ -630,9 +633,12 @@ public class ZanoAssetDecimalsTests
 
         public string? History { get; init; }
 
+        // When the node says something about an asset.
+        public Task AnswersAfter { get; set; } = Task.CompletedTask;
+
         // The reply for each asset. Null: the call fails.
-        public Dictionary<string, string?> Assets { get; } = [];
-        public Dictionary<string, int> Calls { get; } = [];
+        public ConcurrentDictionary<string, string?> Assets { get; } = new();
+        public ConcurrentDictionary<string, int> Calls { get; } = new();
         public int Asked(string assetId) => Calls.GetValueOrDefault(assetId);
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -663,6 +669,7 @@ public class ZanoAssetDecimalsTests
                     var assetId = payload["params"]!.Value<string>("asset_id")!;
                     Calls[assetId] = Calls.GetValueOrDefault(assetId) + 1;
                     reply = Assets[assetId];
+                    await AnswersAfter;
                     break;
                 default:
                     throw new InvalidOperationException($"Unexpected call {method}.");

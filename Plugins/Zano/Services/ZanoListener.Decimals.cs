@@ -56,12 +56,9 @@ namespace BTCPayServer.Plugins.Zano.Services
                 return false;
             }
 
-            // The status update asks for the asset in the list, so that no payment has to wait here
-            // for a node that does not answer. An open invoice can still have another asset.
-            if (!string.Equals(assetId, network.AssetId, StringComparison.OrdinalIgnoreCase))
-            {
-                await _zanoRpcProvider.AskForAssetAsync(network.CryptoCode, assetId, cancellationToken);
-            }
+            // Asks without waiting for the answer, because a node that hangs would hold up all other
+            // payments. The next poll has it.
+            _ = _zanoRpcProvider.AskForAssetAsync(network.CryptoCode, assetId, cancellationToken);
             var saved = SavedDecimals(handler, invoice);
             var state = _zanoRpcProvider.Assets.StateOf(network, assetId, saved);
             if (state == ZanoAssetState.Confirmed)
