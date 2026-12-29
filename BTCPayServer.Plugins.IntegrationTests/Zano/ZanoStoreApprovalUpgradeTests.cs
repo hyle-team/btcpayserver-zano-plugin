@@ -27,6 +27,27 @@ namespace BTCPayServer.Plugins.IntegrationTests.Zano;
 public class ZanoStoreApprovalUpgradeTests(ITestOutputHelper helper) : ZanoIntegrationTestBase(helper)
 {
     [Fact]
+    public async Task AStoreThatCannotBeReadDoesNotHoldBackTheOthers()
+    {
+        await using var s = CreateServerTester(newDb: true);
+        await s.StartAsync();
+        var admin = await CreateUserAsync(s, isAdmin: true);
+        var owner = await CreateUserAsync(s, isAdmin: false);
+        var readable = new[] { await CreateStoreAsync(s, owner, "First", "ZANO"), await CreateStoreAsync(s, owner, "Second", "ZANO") };
+        var broken = await CreateStoreAsync(s, owner, "Broken", "ZANO");
+        broken.SetPaymentMethodConfig(PaymentMethodId.Parse("zano-chain"), new JObject());
+        await s.PayTester.StoreRepository.UpdateStore(broken);
+        Assert.Throws<ArgumentException>(() => broken.GetPaymentMethodConfigs());
+
+        await ForgetUpgradeAsync(s);
+        await StartAgainAsync(s);
+        await StartAgainAsync(s);
+
+        Assert.Equal(readable.Select(store => store.Id).Order(), (await NotificationsAsync(s, admin)).Select(n => n.StoreId).Order());
+        Assert.Null(await s.PayTester.GetService<ZanoStoreWalletAccess>().GetDecisionAsync(broken.Id));
+    }
+
+    [Fact]
     public async Task ServerAdminsAreToldOnceWhichStoresWait()
     {
         await using var s = CreateServerTester(newDb: true);

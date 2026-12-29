@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Contracts;
 using BTCPayServer.Client;
 using BTCPayServer.Data;
+using BTCPayServer.Payments;
 using BTCPayServer.Plugins.Zano.Configuration;
 using BTCPayServer.Plugins.Zano.Payments;
 using BTCPayServer.Services;
@@ -109,6 +110,20 @@ public class ZanoStoreApprovalUpgrade(
     private static bool IsActive(ApplicationUser admin) => !admin.IsDisabled || admin.IsDisabledTemporarily;
 
     private bool OffersZano(StoreData store) =>
-        store.GetPaymentMethodConfigs(onlyEnabled: true).Keys
-            .Any(id => handlers.TryGetValue(id, out var handler) && handler is ZanoPaymentMethodHandler);
+        ReadPaymentMethods(store).Any(id => handlers.TryGetValue(id, out var handler) && handler is ZanoPaymentMethodHandler);
+
+    // The API can save a payment method twice, in capital and in small letters. After that BTCPay Server cannot read
+    // the store any more. Such a store gets no approval, and it must not hold back the others.
+    private IEnumerable<PaymentMethodId> ReadPaymentMethods(StoreData store)
+    {
+        try
+        {
+            return store.GetPaymentMethodConfigs(onlyEnabled: true).Keys;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "The payment methods of store {StoreId} cannot be read, so it is not approved for the shared Zano wallet", store.Id);
+            return [];
+        }
+    }
 }
