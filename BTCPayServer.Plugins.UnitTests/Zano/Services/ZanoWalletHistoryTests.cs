@@ -85,8 +85,9 @@ public class ZanoWalletHistoryTests
     }
 
     // Between two pages transfers arrive, and waiting ones get their block. Both move the rows
-    // of the second page down.
+    // of the second page down. Those that go on waiting do not.
     [Theory]
+    [InlineData(5, 2, 0)]
     [InlineData(0, 3, 0)]
     [InlineData(5, 0, 5)]
     [InlineData(5, 2, 3)]
